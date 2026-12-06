@@ -138,7 +138,7 @@ class Anthropic(Provider):
 def _messages(history: Sequence[Message]) -> list[MessageParam]:
     """Consecutive tool results share one user message, as the API expects for parallel calls."""
 
-    def convert(message: Message) -> MessageParam:
+    def convert(message: UserMessage | AssistantMessage) -> MessageParam:
         match message:
             case UserMessage(audio=audio) if audio:
                 raise TypeError("the Messages API does not take audio")
@@ -158,8 +158,6 @@ def _messages(history: Sequence[Message]) -> list[MessageParam]:
                     for c in calls
                 ]
                 return {"role": "assistant", "content": [*text, *uses]}
-            case ToolResult():
-                raise AssertionError("tool results are grouped before conversion")
 
     def result(message: ToolResult) -> ContentBlockParam:
         """A result that loads deferred tools carries a `tool_reference` per tool, which the API expands in place."""
@@ -180,11 +178,11 @@ def _messages(history: Sequence[Message]) -> list[MessageParam]:
         )
 
     def grouped() -> Iterator[MessageParam]:
-        for are_results, group in groupby(history, key=lambda m: isinstance(m, ToolResult)):
-            if are_results:
-                yield {"role": "user", "content": [result(m) for m in group if isinstance(m, ToolResult)]}
-            else:
-                yield from (convert(m) for m in group)
+        for _, group in groupby(history, key=lambda m: isinstance(m, ToolResult)):
+            messages = list(group)
+            if results := [m for m in messages if isinstance(m, ToolResult)]:
+                yield {"role": "user", "content": [result(m) for m in results]}
+            yield from (convert(m) for m in messages if not isinstance(m, ToolResult))
 
     return list(grouped())
 

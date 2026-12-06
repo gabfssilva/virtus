@@ -2,12 +2,11 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from itertools import takewhile
-from types import MethodType
 
 from virtus.message import AudioDelta, Event, Message, TextDelta, ToolCallDelta, UserMessage
-from virtus.middleware import Capability, Middleware, Next
-from virtus.request import Request
-from virtus.tool import Tool
+from virtus.middleware import Capability, Method, Middleware, Next
+from virtus.request import Request, paragraphs
+from virtus.tool import FunctionTool
 
 
 class Capabilities(Capability):
@@ -27,7 +26,7 @@ class Capabilities(Capability):
 
         def member_middleware(name: str) -> Iterator[Middleware]:
             match getattr(self, name):
-                case Tool() as tool:
+                case FunctionTool() as tool:
                     yield from replace(tool, name=f"{prefix}__{tool.name}").middleware()
                 case Capability() as capability:
                     yield from capability.middleware()
@@ -36,16 +35,11 @@ class Capabilities(Capability):
 
 
 @dataclass(frozen=True)
-class Context(Capability):
-    function: Callable[..., str | Awaitable[str]]
-
-    def __get__(self, instance: object | None, owner: type | None = None) -> "Context":
-        return self if instance is None else replace(self, function=MethodType(self.function, instance))
-
+class Context(Method[Callable[..., str | Awaitable[str]]], Capability):
     def middleware(self) -> tuple[Middleware, ...]:
         async def add(request: Request, next: Next) -> AsyncIterator[Event]:
             text = await _resolve(self.function())
-            system = "\n\n".join(part for part in (request.system, text) if part)
+            system = paragraphs(request.system, text)
             async for event in next(replace(request, system=system)):
                 yield event
 
@@ -53,12 +47,7 @@ class Context(Capability):
 
 
 @dataclass(frozen=True)
-class OnInput(Capability):
-    function: Callable[..., UserMessage | Awaitable[UserMessage]]
-
-    def __get__(self, instance: object | None, owner: type | None = None) -> "OnInput":
-        return self if instance is None else replace(self, function=MethodType(self.function, instance))
-
+class OnInput(Method[Callable[..., UserMessage | Awaitable[UserMessage]]], Capability):
     def middleware(self) -> tuple[Middleware, ...]:
         async def rewrite(request: Request, next: Next) -> AsyncIterator[Event]:
             if request.iteration == 0:
@@ -77,17 +66,12 @@ class OnInput(Capability):
 
 
 @dataclass(frozen=True)
-class OnMessage(Capability):
+class OnMessage(Method[Callable[..., Message | Awaitable[Message]]], Capability):
     """Sees every complete message: assistant replies, including tool calls, and tool results.
 
     Streamed deltas pass through untouched. Raising on an assistant message stops the run
     before its tool calls execute; returning a modified message does not change which calls run.
     """
-
-    function: Callable[..., Message | Awaitable[Message]]
-
-    def __get__(self, instance: object | None, owner: type | None = None) -> "OnMessage":
-        return self if instance is None else replace(self, function=MethodType(self.function, instance))
 
     def middleware(self) -> tuple[Middleware, ...]:
         async def apply(request: Request, next: Next) -> AsyncIterator[Event]:

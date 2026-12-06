@@ -160,6 +160,17 @@ def describe_items():
         provider.proceed.set()
         assert await anext(items) == Person(name="Bia", age=25)
 
+    async def it_records_the_answer_in_the_thread():
+        answer = AssistantMessage(_answer([{"name": "Ana", "age": 30}]))
+
+        @agent(provider=Scripted(answer))
+        async def listing(topic: str) -> AsyncIterator[Person]: ...
+
+        thread = listing.thread()
+
+        assert [p async for p in thread("x")] == [Person(name="Ana", age=30)]
+        assert thread.history == (UserMessage("x"), answer)
+
     async def it_is_a_list_when_delegated_to():
         research = Scripted(AssistantMessage(_answer([{"name": "Ana", "age": 30}])))
 
@@ -201,6 +212,29 @@ def describe_snapshot():
         assert type(third) is Person
         with pytest.raises(StopAsyncIteration):
             await anext(snapshots)
+
+    async def it_keeps_digits_at_the_end_of_partial_text():
+        provider = Chunked('{"value": {"name": "R2', 'D2", "age": 30}}')
+
+        @agent(provider=provider)
+        async def bio(name: str) -> Snapshot[Person]: ...
+
+        snapshots = bio("x")
+
+        assert (await anext(snapshots)).name == "R2"
+        provider.proceed.set()
+        assert await anext(snapshots) == Person(name="R2D2", age=30)
+
+    async def it_records_the_answer_in_the_thread():
+        answer = AssistantMessage(_answer({"name": "Ana", "age": 30}))
+
+        @agent(provider=Scripted(answer))
+        async def bio(name: str) -> Snapshot[Person]: ...
+
+        thread = bio.thread()
+
+        assert [s async for s in thread("x")][-1] == Person(name="Ana", age=30)
+        assert thread.history == (UserMessage("x"), answer)
 
     async def it_fills_nested_models_and_lists():
         paper = {"title": "Bees", "authors": [{"name": "Ana", "age": 30}, {"name": "Bia", "age": 25}]}

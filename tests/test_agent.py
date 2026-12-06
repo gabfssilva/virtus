@@ -130,7 +130,6 @@ def describe_dispatch():
 
         [dispatch] = lead_provider.requests[0].tools
         assert dispatch.name == "dispatch"
-        assert list(dispatch.parameters.model_fields) == ["to", "arguments"]
         assert dispatch.schema["properties"] == {
             "to": {
                 "description": "Addresses: `agent` or `agent:conversation`.",
@@ -195,9 +194,16 @@ def describe_images():
         file = tmp_path / "pixel.png"
         file.write_bytes(b"\x89PNG")
 
+        (tmp_path / "photo.JPG").write_bytes(b"\xff\xd8")
+        (tmp_path / "voice.opus").write_bytes(b"OggS")
+
         assert Image.read(file) == Image(b"\x89PNG", "image/png")
+        assert Image.read(tmp_path / "photo.JPG") == Image(b"\xff\xd8", "image/jpeg")
+        assert Audio.read(tmp_path / "voice.opus") == Audio(b"OggS", "audio/ogg")
         with pytest.raises(ValueError, match="unsupported image type"):
             Image.read(tmp_path / "notes.txt")
+        with pytest.raises(ValueError, match="unsupported audio type"):
+            Audio.read(file)
 
 
 def describe_replace():
@@ -224,7 +230,7 @@ def describe_replace():
         assert first.requests[0].system == "Be brief."
         assert second.requests[0].system == "Be brief."
         assert [t.name for t in second.requests[0].tools] == ["bark"]
-        assert pet.chain == ()
+        assert pet.capabilities == ()
 
     async def it_shares_the_journal_unless_one_is_given():
         @agent(provider=Scripted(AssistantMessage("hi")))

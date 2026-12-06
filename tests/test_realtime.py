@@ -144,8 +144,10 @@ def describe_realtime_session():
 
         async with assistant.thread().live() as call:
             await call.show(Image(b"\x89PNG", "image/png"))
-            [e async for e in call.turn()]
+            turn = call.turn()
+            await anext(turn)
             await call.interrupt(750)
+            [e async for e in turn]
 
         assert connection.sent[1] == (
             "conversation.item.create",
@@ -160,6 +162,28 @@ def describe_realtime_session():
         assert connection.sent[-2:] == [
             ("response.cancel", {}),
             ("conversation.item.truncate", {"item_id": "i1", "content_index": 0, "audio_end_ms": 750}),
+        ]
+
+    async def it_only_truncates_a_finished_reply_and_never_one_from_an_earlier_turn():
+        connection = Connection([added("i1"), transcript("Hi"), done("completed")], [done("completed")])
+        provider = ChatCompletions("gpt-realtime-2.1-mini")
+        provider.__dict__["_client"] = SimpleNamespace(realtime=SimpleNamespace(connect=connection.connect))
+
+        @agent(provider=provider)
+        async def assistant(message: str) -> str: ...
+
+        async with assistant.thread().live() as call:
+            [e async for e in call.turn()]
+            await call.interrupt(300)
+            [e async for e in call.turn()]
+            await call.interrupt(200)
+
+        assert connection.sent[1:] == [
+            ("input_audio_buffer.commit", {}),
+            ("response.create", {}),
+            ("conversation.item.truncate", {"item_id": "i1", "content_index": 0, "audio_end_ms": 300}),
+            ("input_audio_buffer.commit", {}),
+            ("response.create", {}),
         ]
 
     async def it_ignores_a_cancel_that_found_no_reply_in_progress():
@@ -192,13 +216,15 @@ def describe_realtime_session():
                 [e async for e in call.turn()]
 
 
-def it_wraps_pcm16_as_a_wav_file():
-    clip = Audio.pcm16(b"\x01\x02\x03\x04")
+def describe_pcm16():
+    def it_wraps_pcm_as_a_wav_file_at_the_rate_given_or_24_khz():
+        clip, slow = Audio.pcm16(b"\x01\x02\x03\x04"), Audio.pcm16(b"\x01\x02", rate=16_000)
 
-    with wave.open(io.BytesIO(clip.data)) as file:
-        assert (file.getnchannels(), file.getsampwidth(), file.getframerate()) == (1, 2, 24_000)
-        assert file.readframes(2) == b"\x01\x02\x03\x04"
-    assert clip.media_type == "audio/wav"
+        with wave.open(io.BytesIO(clip.data)) as file, wave.open(io.BytesIO(slow.data)) as other:
+            assert (file.getnchannels(), file.getsampwidth(), file.getframerate()) == (1, 2, 24_000)
+            assert file.readframes(2) == b"\x01\x02\x03\x04"
+            assert other.getframerate() == 16_000
+        assert clip.media_type == "audio/wav"
 
 
 def added(item_id: str) -> RealtimeServerEvent:

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Hashable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from functools import reduce
 from itertools import count
 from operator import add
@@ -25,9 +26,9 @@ from virtus.message import (
     Usage,
     UserMessage,
 )
-from virtus.middleware import Capability, Middleware, Next
+from virtus.middleware import Capability, Middleware, chain
 from virtus.provider import LiveProvider, Session
-from virtus.request import Request
+from virtus.request import Modality, Request
 
 if TYPE_CHECKING:
     from virtus.agent import Agent
@@ -83,7 +84,7 @@ class Thread[**P, R](Capability, Conversation):
         self._path = path or (agent.name, uuid4().hex)
         self.id = self._path[-1]
         self._journal = journal or MemoryJournal()
-        self._lock = _lock(self._journal, self._path)
+        self._lock = _lock(self._journal.key(self._path))
 
     @property
     def path(self) -> tuple[str, ...]:
@@ -124,7 +125,8 @@ class Thread[**P, R](Capability, Conversation):
         if not isinstance(provider, LiveProvider):
             raise TypeError(f"{provider!r} has no realtime connection")
         async with provider.connect() as session:
-            yield Live(session, lambda message: self._stream(message, session))
+            spoken = _Answering.spoken(session)
+            yield Live(session, lambda message: self._stream(message, spoken))
 
     def middleware(self) -> tuple[Middleware, ...]:
         return (dispatching(Target(self.agent, lambda parent, thread: self)),)
@@ -135,20 +137,20 @@ class Thread[**P, R](Capability, Conversation):
     def child(self, key: tuple[str, str], agent: Agent[..., object]) -> Conversation:
         return Thread(agent, (*self._path, *key), self._journal)
 
-    async def _stream(self, message: UserMessage | None, live: Session | None = None) -> AsyncIterator[Event]:
+    async def _stream(
+        self, message: UserMessage | None, answering: _Answering | None = None
+    ) -> AsyncGenerator[Event, None]:
         async with self._lock:
-            async for event in self._run(message, live):
+            async for event in self._run(message, answering or _Answering.written(self.agent.output.media)):
                 yield event
 
-    async def _run(self, message: UserMessage | None, live: Session | None) -> AsyncIterator[Event]:
+    async def _run(self, message: UserMessage | None, answering: _Answering) -> AsyncIterator[Event]:
         """Repeat steps until one ends without tool calls, updating the history after each step.
 
         Without a message, the run resumes from the history: nothing is called if it already ends in
-        an answer, which is replayed instead. With a live session, it answers instead of the provider
-        and gets the tool results back.
+        an answer, which is replayed instead.
         """
         agent = self.agent
-        sent: list[Request] = []
         pending = [*self.history, message] if message else [*self.history]
 
         match pending:
@@ -159,21 +161,22 @@ class Thread[**P, R](Capability, Conversation):
                 yield answer
                 return
 
-        async def terminal(request: Request) -> AsyncIterator[Event]:
+        async def step(request: Request) -> AsyncIterator[Event]:
+            """One reply, then the tool calls it asked for, run in parallel."""
+            tools = (*request.tools, *request.deferred)
+            known = {t.name: t for t in tools}
+            if len(known) < len(tools):
+                names = [t.name for t in tools]
+                repeated = sorted({name for name in names if names.count(name) > 1})
+                raise ValueError(f"{agent.name}: more than one tool named {', '.join(repeated)}")
+
             async def execute(call: ToolCall) -> ToolResult:
-                known = (*request.tools, *request.deferred)
-                if found := next((t for t in known if t.name == call.name), None):
+                if found := known.get(call.name):
                     return await found.execute(call)
                 return ToolResult(call.id, call.name, f"Unknown tool: {call.name}", is_error=True)
 
-            sent.append(request)
             reply: AssistantMessage | None = None
-            if live:
-                events = live.respond(request.system, (*request.tools, *request.loaded))
-            else:
-                events = request.provider.complete(request)
-
-            async for event in events:
+            async for event in answering.respond(request):
                 if isinstance(event, AssistantMessage):
                     reply = event
                 yield event
@@ -185,36 +188,37 @@ class Thread[**P, R](Capability, Conversation):
                 tasks = [group.create_task(execute(call)) for call in reply.tool_calls]
 
             for task in tasks:
-                if live:
-                    await live.deliver(task.result())
+                await answering.deliver(task.result())
                 yield task.result()
 
-        def link(inner: Next, outer: Middleware) -> Next:
-            return lambda request: outer(request, inner)
-
-        innermost: Next = terminal
-        step = reduce(link, reversed(agent.chain), innermost)
-
         for iteration in count():
-            sent.clear()
+            sent: Request | None = None
+
+            async def terminal(request: Request) -> AsyncIterator[Event]:
+                """Record what the middleware let through: that, not the request it started from, is the history."""
+                nonlocal sent
+                sent = request
+                async for event in step(request):
+                    yield event
+
             produced: list[Message] = []
             request = Request(
                 system=agent.system,
                 messages=tuple(pending),
                 tools=(),
                 output=agent.output.schema,
-                media=("audio",) if live else agent.output.media,
+                media=answering.media,
                 iteration=iteration,
                 provider=agent.provider,
                 thread=self,
             )
 
-            async for event in step(request):
+            async for event in chain(agent.chain, terminal)(request):
                 if not isinstance(event, (TextDelta, AudioDelta, ToolCallDelta)):
                     produced.append(event)
                 yield event
 
-            pending = [*(sent[-1].messages if sent else pending), *produced]
+            pending = [*(sent.messages if sent else pending), *produced]
             self._journal.write(self._path, pending)
 
             match produced:
@@ -224,12 +228,35 @@ class Thread[**P, R](Capability, Conversation):
                     return
 
 
-_locks: WeakValueDictionary[tuple[int, tuple[str, ...]], asyncio.Lock] = WeakValueDictionary()
+@dataclass(frozen=True)
+class _Answering:
+    """What answers each step of a run: the request's provider, or a live session, which also takes the tool
+    results back and always answers aloud."""
+
+    media: tuple[Modality, ...]
+    respond: Callable[[Request], AsyncIterator[Event]]
+    deliver: Callable[[ToolResult], Awaitable[None]]
+
+    @classmethod
+    def written(cls, media: tuple[Modality, ...]) -> _Answering:
+        async def keep(result: ToolResult) -> None:
+            pass
+
+        return cls(media, lambda request: request.provider.complete(request), keep)
+
+    @classmethod
+    def spoken(cls, session: Session) -> _Answering:
+        def respond(request: Request) -> AsyncIterator[Event]:
+            return session.respond(request.system, (*request.tools, *request.loaded))
+
+        return cls(("audio",), respond, session.deliver)
 
 
-def _lock(journal: Journal, path: tuple[str, ...]) -> asyncio.Lock:
-    """One lock per conversation, shared by every handle to it and dropped with the last one."""
-    key = (id(journal), path)
+_locks: WeakValueDictionary[Hashable, asyncio.Lock] = WeakValueDictionary()
+
+
+def _lock(key: Hashable) -> asyncio.Lock:
+    """One lock per stored conversation, shared by every handle to it and dropped with the last one."""
     if found := _locks.get(key):
         return found
     lock = _locks[key] = asyncio.Lock()

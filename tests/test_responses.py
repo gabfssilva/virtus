@@ -1,8 +1,8 @@
+import json
 from collections.abc import AsyncIterator
-from types import SimpleNamespace
 
+import httpx2
 import pytest
-from openai import omit
 from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
@@ -133,6 +133,17 @@ def describe_input():
             },
         ]
 
+    def it_keeps_a_tool_of_its_own_named_tool_search_a_function_without_deferred_tools():
+        history = (
+            AssistantMessage(tool_calls=(ToolCall("c1", "tool_search", '{"query": "weather"}'),)),
+            ToolResult("c1", "tool_search", "found"),
+        )
+
+        assert _input(history, ()) == [
+            {"type": "function_call", "call_id": "c1", "name": "tool_search", "arguments": '{"query": "weather"}'},
+            {"type": "function_call_output", "call_id": "c1", "output": "found"},
+        ]
+
     def it_refuses_audio():
         with pytest.raises(TypeError, match="audio"):
             _input((UserMessage("hi", audio=(Audio(b"RIFF", "audio/wav"),)),), ())
@@ -154,9 +165,10 @@ def describe_streaming():
             completed(input=12, output=3),
         ]
         second_turn: list[ResponseStreamEvent] = [text_delta("done"), completed(input=20, output=1)]
-        provider = Responses(temperature=0, max_tokens=300, reasoning_effort="low")
         client = Replaying(first_turn, second_turn)
-        provider.__dict__["_client"] = client
+        provider = Responses(
+            api_key="k", http_client=client.http, temperature=0, max_tokens=300, reasoning_effort="low"
+        )
 
         @agent(provider=provider, system="Be brief.", capabilities=[weather])
         async def bot(message: str) -> AsyncIterator[Event]: ...
@@ -182,7 +194,7 @@ def describe_streaming():
         assert first["instructions"] == "Be brief."
         assert first["tools"] == [_tool(weather)]
         assert (first["temperature"], first["max_output_tokens"], first["reasoning"]) == (0, 300, {"effort": "low"})
-        assert (first["store"], first["text"]) == (False, omit)
+        assert first["store"] is False and "text" not in first
         second = client.calls[1]["input"]
         assert isinstance(second, list) and second[-2:] == [
             {"type": "function_call_output", "call_id": "c1", "output": "sunny in Paris"},
@@ -198,9 +210,8 @@ def describe_streaming():
             status="completed",
             type="tool_search_call",
         )
-        provider = Responses()
         client = Replaying([added(search), done(search)], [text_delta("done")])
-        provider.__dict__["_client"] = client
+        provider = Responses(api_key="k", http_client=client.http)
 
         @agent(provider=provider, capabilities=[lazy(weather)])
         async def bot(message: str) -> str: ...
@@ -229,9 +240,8 @@ def describe_streaming():
         ]
 
     async def it_asks_for_structured_output_through_the_text_format():
-        provider = Responses()
         client = Replaying([text_delta('{"value": {"city": "Paris", "sunny": true}}')])
-        provider.__dict__["_client"] = client
+        provider = Responses(api_key="k", http_client=client.http)
 
         @agent(provider=provider)
         async def forecast(city: str) -> Forecast: ...
@@ -250,14 +260,13 @@ def describe_streaming():
         with pytest.raises(TypeError, match="text only"):
             await speak("hi")
 
-        refusing, failing = Responses(), Responses()
         refusal = ResponseRefusalDoneEvent(
             content_index=0, item_id="m1", output_index=0, refusal="no", sequence_number=1, type="response.refusal.done"
         )
         error = ResponseError(code="server_error", message="boom")
         failure = ResponseFailedEvent(response=response(error=error), sequence_number=1, type="response.failed")
-        refusing.__dict__["_client"] = Replaying([refusal])
-        failing.__dict__["_client"] = Replaying([failure])
+        refusing = Responses(api_key="k", http_client=Replaying([refusal]).http)
+        failing = Responses(api_key="k", http_client=Replaying([failure]).http)
 
         @agent(provider=refusing)
         async def refused(message: str) -> str: ...
@@ -328,20 +337,18 @@ def response(*, usage: ResponseUsage | None = None, error: ResponseError | None 
 
 
 class Replaying:
-    """Stands in for `AsyncOpenAI`: each `responses.create` records its arguments and streams the next turn."""
+    """A Responses server behind `httpx2.MockTransport`: records the JSON body of each request and streams the next
+    turn's events back as server-sent events."""
 
     def __init__(self, *turns: list[ResponseStreamEvent]) -> None:
-        self.responses = SimpleNamespace(create=self.create)
         self.turns = list(turns)
         self.calls: list[dict[str, object]] = []
+        self.http = httpx2.AsyncClient(transport=httpx2.MockTransport(self.answer))
 
-    async def create(self, **arguments: object) -> AsyncIterator[ResponseStreamEvent]:
-        async def stream(events: list[ResponseStreamEvent]) -> AsyncIterator[ResponseStreamEvent]:
-            for event in events:
-                yield event
-
-        self.calls.append(arguments)
-        return stream(self.turns.pop(0))
+    def answer(self, request: httpx2.Request) -> httpx2.Response:
+        self.calls.append(json.loads(request.content))
+        body = "".join(f"event: {e.type}\ndata: {e.model_dump_json()}\n\n" for e in self.turns.pop(0))
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=body)
 
 
 class Forecast(BaseModel):

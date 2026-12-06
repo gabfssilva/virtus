@@ -2,7 +2,7 @@ import json
 
 from tests.scripted import Scripted, calls
 from virtus import AssistantMessage, Capabilities, ToolResult, agent, context, lazy, tool
-from virtus.lazy import HEADER, Query, Ranking, find
+from virtus.lazy import HEADER, Query, Ranking, Search, find
 
 
 @tool
@@ -57,7 +57,23 @@ def describe_lazy():
 
         [search] = provider.requests[0].tools
         assert provider.requests[0].system == "Also: clock, weather"
-        assert (search.description, search.parameters.model_fields["limit"].default) == ("Find tools.", 1)
+        assert isinstance(search, Search)
+        assert (search.description, search.query.model_fields["limit"].default) == ("Find tools.", 1)
+
+    async def it_takes_the_texts_of_its_answers():
+        searches = calls(("tool_search", {"query": "oracle"})), calls(("tool_search", {"query": "time"}))
+        provider = Scripted(*searches, AssistantMessage("ok"))
+        deferring = lazy(clock, weather, loaded="Carregadas:", unmatched="Nada para {query} entre {tools}; {x} fica.")
+
+        @agent(provider=provider, capabilities=[deferring])
+        async def assistant(message: str) -> str: ...
+
+        await assistant("go")
+
+        nothing, found = provider.requests[1].messages[-1], provider.requests[2].messages[-1]
+        assert isinstance(nothing, ToolResult) and isinstance(found, ToolResult)
+        assert nothing.content == "Nada para 'oracle' entre clock, weather; {x} fica."
+        assert found.content == "Carregadas:\n- clock: The time now."
 
     async def it_keeps_what_was_loaded_for_the_rest_of_the_conversation_only():
         replies = calls(("tool_search", {"query": "time"})), AssistantMessage("ok"), AssistantMessage("ok")
@@ -151,6 +167,13 @@ def describe_find():
         assert find(catalog, "an a to up") == []
         assert find((), "weather") == []
         assert len(find(catalog, "an http request or a wikipedia article", limit=2)) == 2
+
+    def it_finds_nothing_in_a_catalog_without_words():
+        @tool
+        def go() -> str:
+            return ""
+
+        assert find((go,), "go anywhere") == []
 
     def it_takes_the_ranking():
         assert len(find(catalog, "an http request or a wikipedia article", ranking=Ranking(cutoff=1))) == 1

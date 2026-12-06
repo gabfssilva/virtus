@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 
 from virtus.message import Event, ToolCall, ToolResult
 from virtus.middleware import Middleware, Next
-from virtus.request import Request
+from virtus.request import Request, paragraphs
 from virtus.tool import Tool
 
 PLACEHOLDER = re.compile(r"\{\{\s*secrets\.([A-Za-z_][\w-]*)\s*\}\}")
@@ -24,8 +24,9 @@ def secrets(intro: str = INTRO, /, **values: str | tuple[str, str]) -> Middlewar
     """Make these secrets usable as `{{secrets.name}}` in the arguments of any tool before it in the chain.
 
     A value may come with a description: `secrets(github=(token, "GitHub token"))`. Put `secrets()`
-    after the tools it guards; tools added later in the chain are not covered. `intro` opens the list of
-    secrets in the system prompt; it is positional, so that any name is free for a secret.
+    after the tools it guards; tools added later in the chain are not covered, nor is `dispatch`, so a
+    secret never reaches another agent. `intro` opens the list of secrets in the system prompt; it is
+    positional, so that any name is free for a secret.
     """
     described = {name: (value, "") if isinstance(value, str) else value for name, value in values.items()}
     vault = {name: value for name, (value, _) in described.items()}
@@ -33,7 +34,7 @@ def secrets(intro: str = INTRO, /, **values: str | tuple[str, str]) -> Middlewar
     note = "\n".join((intro, *lines))
 
     async def guard(request: Request, next: Next) -> AsyncIterator[Event]:
-        system = "\n\n".join(part for part in (request.system, note) if part)
+        system = paragraphs(request.system, note)
         tools = tuple(Guarded.over(tool, vault) for tool in request.tools)
         deferred = tuple(Guarded.over(tool, vault) for tool in request.deferred)
         async for event in next(replace(request, system=system, tools=tools, deferred=deferred)):
@@ -51,7 +52,7 @@ class Guarded(Tool):
 
     @classmethod
     def over(cls, tool: Tool, vault: Mapping[str, str]) -> "Guarded":
-        return cls(tool.name, tool.description, tool.parameters, tool.function, tool, vault)
+        return cls(tool.name, tool.description, tool, vault)
 
     @property
     def schema(self) -> Mapping[str, object]:
@@ -72,6 +73,8 @@ class Guarded(Tool):
         result = await self.inner.execute(replace(call, arguments=arguments))
         content = result.content
         for name, value in self.vault.items():
-            if value:
-                content = content.replace(value, f"{{{{secrets.{name}}}}}")
+            # A result serialized as JSON carries the value escaped, with or without non-ASCII escapes.
+            forms = {value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]}
+            for form in sorted(filter(None, forms), key=len, reverse=True):
+                content = content.replace(form, f"{{{{secrets.{name}}}}}")
         return replace(result, content=content)

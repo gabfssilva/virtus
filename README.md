@@ -174,6 +174,12 @@ The next request passes through the tool middleware, then through `knowledge` an
 The model receives the saved papers and any notes that already exist. It also gets tools
 to write or delete notes, so findings from one question can inform the next.
 
+`knowledge` also lets the model add documents it finds: `knowledge__add(url, title)` fetches a page,
+a text file or a PDF into `./papers/ingested/` (a page as Markdown with its source, a PDF as it came),
+and `knowledge__remove(id)` takes one out again. It never touches the files you put there yourself.
+`ingest="web"` names another folder, and `ingest=None` keeps the collection read-only; so does giving
+only files, not a directory.
+
 Both stores work with PDF, Markdown and text files. A PDF is read as its pages' text, with OCR
 on scanned pages (the `pdf` extra). While their content fits `max_tokens`, it goes in the prompt.
 Beyond that they supply an index and a read tool, then search and read tools when the index
@@ -204,17 +210,21 @@ embedded on each search. `memory` accepts the same `embedder=` option.
 `Embeddings` uses OpenAI's `/v1/embeddings` API or a compatible `base_url`. `dimensions=` can
 shorten vectors on models that support it; `input_type=True` sends Voyage's query/document
 hint. You can also provide your own `Embedder`. For multiple collections, `name=` separates
-their tools; `Store` exposes loading, reading and async search directly.
+their tools; `Store` exposes loading, reading and async search directly. What the model reads about
+a store is yours to change: `intro=` opens its section of the system prompt, and `texts=Texts(...)`
+(from `virtus.knowledge`) holds the rest, tool descriptions included; `{name}` in them stands for the name.
 See [memory and knowledge](examples/12_memory_and_knowledge.py).
 
 If the researcher should organize files or write a report to disk, add
 [`workspace(path)`](examples/24_workspace.py). It offers read, write, exact edit, list and
-regex search tools confined to that directory.
+regex search tools confined to that directory, `workspace__read` and so on; `note=` is what the
+system prompt says about them.
 
 For context held in your application, a `@context` function can return text to add to each
 step's system prompt. When that context and several tools share state, put them in a
 [`Capabilities` class](examples/06_capabilities_class.py): its decorated methods share `self`,
-and tool names get a prefix such as `notebook__save`.
+and tool names get a prefix such as `notebook__save`, the same `name__tool` form as `workspace__read`,
+`knowledge__search`, `memory__remember` and MCP tools.
 
 ## Follow up on a question
 
@@ -300,7 +310,8 @@ to the agent's capabilities. Servers can be stdio commands, streamable HTTP URLs
 As that collection grows, [`lazy(*capabilities)`](examples/27_lazy_tools.py) offers tool search
 so the model can discover what it needs. Discovered tools stay available in the conversation.
 Anthropic and Responses use native deferred loading; Chat Completions adds discovered tools
-to subsequent requests. If a tool needs a token, add [`secrets(**values)`](examples/25_vault.py)
+to subsequent requests. `header=`, `description=`, `loaded=` and `unmatched=` set what the model
+reads about the search. If a tool needs a token, add [`secrets(**values)`](examples/25_vault.py)
 after the tools it guards. It substitutes `{{secrets.name}}` before execution and redacts
 the value from the result.
 
@@ -323,7 +334,11 @@ Adding the critic gives the researcher a `dispatch(to, arguments)` tool. It can 
 for a one-off review or `critic:topic` to keep a conversation, using the critic's function arguments.
 Multiple addresses run in parallel, with replies or errors keyed by address. Child conversations
 live under the caller's thread in its journal; you can also pass an existing thread as a
-capability. Dispatch accepts text and structured arguments, but cannot pass media parameters.
+capability. Dispatch accepts text and structured arguments; an agent with an `Image`, `Audio` or
+`File` parameter is refused, since the model cannot pass media. The tool is added after every
+capability has run, so `secrets()` never fills a secret into another agent's message and `lazy()`
+never hides it. `dispatch=Dispatch(header=..., description=..., conversations=...)` on the calling
+agent changes how its agents are presented.
 See [delegation](examples/09_delegation.py) and [a research team](examples/22_academic_researcher.py).
 
 ## Reuse an agent
@@ -340,7 +355,7 @@ responses_researcher = searching_researcher.replace(provider=Responses())
 ```
 
 `extend` appends capabilities; `replace` changes settings such as `provider`, `system`,
-`capabilities` or `journal`. Both return a new agent, leaving the original unchanged, and keep
+`capabilities`, `journal` or `dispatch`. Both return a new agent, leaving the original unchanged, and keep
 its journal unless you replace it. Here, one variant adds tracing and the other uses Responses
 with the same prompt and tools.
 
@@ -359,7 +374,8 @@ Providers accept model names, credentials and generation settings; the built-in 
 To supply your own integrations, implement the protocols:
 [`Provider.complete(request)`](src/virtus/provider.py) streams deltas followed by one
 `AssistantMessage`, `Embedder.embed(texts, kind)` produces vectors, and
-[`Journal`](src/virtus/journal.py) stores history. `LiveProvider` and `Session` define realtime
+[`Journal`](src/virtus/journal.py) stores history; its `key(path)` names where a thread is kept, so two
+journals over the same storage run a thread one call at a time. `LiveProvider` and `Session` define realtime
 connections. These supply the model and storage used by a run; capabilities supply the
 middleware around its steps.
 

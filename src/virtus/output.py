@@ -33,15 +33,15 @@ class Output[R](Protocol):
     def schema(self) -> Mapping[str, object] | None:
         """JSON schema requested from the provider; `None` for plain text.
 
-        Implementations are frozen dataclasses whose `schema` field needs a default: the class-level
-        default is what shadows this property, otherwise their `__init__` would try to set it.
+        A frozen dataclass that takes a schema declares it as a field with a default: the class-level
+        default is what shadows this property, which `__init__` could not set otherwise.
         """
-        ...
+        return None
 
     @property
     def media(self) -> tuple[Modality, ...]:
         """Modalities requested from the provider besides text; empty for most modes."""
-        ...
+        return ()
 
     def consume(self, events: AsyncIterator[Event]) -> R:
         """What a call to the agent returns, built from the run's events."""
@@ -80,7 +80,6 @@ def output(template: Callable[..., object]) -> Output[object]:
 class Value[Out](Output[Awaitable[Out]]):
     adapter: TypeAdapter[Out]
     schema: Mapping[str, object] | None = None
-    media: tuple[Modality, ...] = ()
 
     def consume(self, events: AsyncIterator[Event]) -> Awaitable[Out]:
         return self.final(events)
@@ -92,9 +91,6 @@ class Value[Out](Output[Awaitable[Out]]):
 
 @dataclass(frozen=True)
 class Text(Output[AsyncIterator[str]]):
-    schema: Mapping[str, object] | None = None
-    media: tuple[Modality, ...] = ()
-
     async def consume(self, events: AsyncIterator[Event]) -> AsyncIterator[str]:
         async for event in events:
             if isinstance(event, TextDelta):
@@ -107,8 +103,6 @@ class Text(Output[AsyncIterator[str]]):
 @dataclass(frozen=True)
 class Events(Output[AsyncIterator[Event]]):
     kinds: tuple[type, ...]
-    schema: Mapping[str, object] | None = None
-    media: tuple[Modality, ...] = ()
 
     async def consume(self, events: AsyncIterator[Event]) -> AsyncIterator[Event]:
         async for event in events:
@@ -123,7 +117,6 @@ class Events(Output[AsyncIterator[Event]]):
 class Items[T](Output[AsyncIterator[T]]):
     item: TypeAdapter[T]
     schema: Mapping[str, object] | None = None
-    media: tuple[Modality, ...] = ()
 
     async def consume(self, events: AsyncIterator[Event]) -> AsyncIterator[T]:
         """Emit every item but the last of each partial parse, since the last one may still be open."""
@@ -160,7 +153,6 @@ class Snapshots[T](Output[AsyncIterator[T]]):
     strict: TypeAdapter[T]
     partial: TypeAdapter[T]
     schema: Mapping[str, object] | None = None
-    media: tuple[Modality, ...] = ()
 
     async def consume(self, events: AsyncIterator[Event]) -> AsyncIterator[T]:
         previous: T | None = None
@@ -198,8 +190,9 @@ class Snapshots[T](Output[AsyncIterator[T]]):
 
 @dataclass(frozen=True)
 class Sound(Output[Awaitable[Audio]]):
-    schema: Mapping[str, object] | None = None
-    media: tuple[Modality, ...] = ("audio",)
+    @property
+    def media(self) -> tuple[Modality, ...]:
+        return ("audio",)
 
     def consume(self, events: AsyncIterator[Event]) -> Awaitable[Audio]:
         return self.final(events)
@@ -213,8 +206,9 @@ class Sound(Output[Awaitable[Audio]]):
 
 @dataclass(frozen=True)
 class Picture(Output[Awaitable[Image]]):
-    schema: Mapping[str, object] | None = None
-    media: tuple[Modality, ...] = ("image",)
+    @property
+    def media(self) -> tuple[Modality, ...]:
+        return ("image",)
 
     def consume(self, events: AsyncIterator[Event]) -> Awaitable[Image]:
         return self.final(events)
@@ -246,8 +240,10 @@ async def _final(events: AsyncIterator[Event]) -> AssistantMessage:
 
 
 async def _answers(events: AsyncIterator[Event]) -> AsyncIterator[str | AssistantMessage]:
-    """The text of the assistant message in progress after each delta, then the final message itself."""
+    """The text of the assistant message in progress after each delta, then the final message itself once the
+    run is over, so the thread has recorded it by then."""
     text: list[str] = []
+    final: AssistantMessage | None = None
     last: Message | None = None
 
     async for event in events:
@@ -256,15 +252,16 @@ async def _answers(events: AsyncIterator[Event]) -> AsyncIterator[str | Assistan
                 text.append(content)
                 yield "".join(text)
             case AssistantMessage(tool_calls=()):
-                yield event
-                return
+                final = event
             case AudioDelta() | ToolCallDelta():
                 pass
             case _:
                 text.clear()
                 last = event
 
-    raise RuntimeError(f"the run ended without a final answer, last message: {last!r}")
+    if final is None:
+        raise RuntimeError(f"the run ended without a final answer, last message: {last!r}")
+    yield final
 
 
 _UNTERMINATED_NUMBER = re.compile(r"[-+]?\d[-+.eE\d]*$")
@@ -273,10 +270,20 @@ _UNTERMINATED_NUMBER = re.compile(r"[-+]?\d[-+.eE\d]*$")
 def _partial_value(text: str) -> object | None:
     """Parse the JSON generated so far and return its `value`, or `None` while nothing parses yet.
 
-    A number at the very end is dropped: `25` cut after the `2` would otherwise read as a valid `2`.
+    A number at the very end, outside a string, is dropped: `25` cut after the `2` would otherwise read as a
+    valid `2`.
     """
+    inside, escaped = False, False
+    for char in text:
+        if escaped:
+            escaped = False
+        elif inside and char == "\\":
+            escaped = True
+        elif char == '"':
+            inside = not inside
+
     try:
-        data = from_json(_UNTERMINATED_NUMBER.sub("", text), allow_partial="trailing-strings")
+        data = from_json(text if inside else _UNTERMINATED_NUMBER.sub("", text), allow_partial="trailing-strings")
     except ValueError:
         return None
     return data.get("value") if isinstance(data, dict) else None

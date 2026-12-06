@@ -7,8 +7,8 @@ import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from virtus import File, ToolCall, ToolResult
+from virtus.net import Net
 from virtus.tools import pdf
-from virtus.tools.net import Net
 
 
 def describe_pdf():

@@ -5,6 +5,7 @@ import httpx2
 from openai import AsyncOpenAI, omit
 
 from virtus.provider import Embedder, Kind
+from virtus.providers.connection import Connection
 
 
 class Embeddings(Embedder):
@@ -30,11 +31,7 @@ class Embeddings(Embedder):
         self.model = model
         self.dimensions = dimensions
         self.input_type = input_type
-        self._api_key = api_key
-        self._base_url = base_url
-        self._timeout = timeout
-        self._max_retries = max_retries
-        self._http_client = http_client
+        self._connection = Connection(api_key, base_url, timeout, max_retries, http_client)
 
     async def embed(self, texts: Sequence[str], kind: Kind) -> list[list[float]]:
         if not texts:
@@ -49,14 +46,7 @@ class Embeddings(Embedder):
 
     @cached_property
     def _client(self) -> AsyncOpenAI:
-        """Created on first use, so building an agent doesn't require credentials."""
-        return AsyncOpenAI(
-            api_key=self._api_key,
-            base_url=self._base_url,
-            timeout=self._timeout,
-            max_retries=self._max_retries,
-            http_client=self._http_client,
-        )
+        return self._connection.openai()
 
     def __repr__(self) -> str:
         return f"Embeddings({self.model!r})"

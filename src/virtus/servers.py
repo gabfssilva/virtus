@@ -19,13 +19,12 @@ from mcp import ClientSession, types
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import PaginatedRequestParams
-from pydantic import BaseModel
 from pydantic_core import to_json
 
-from virtus.message import Audio, Event, Image, ToolCall, ToolResult
+from virtus.message import Audio, Event, Image, ToolCall, ToolResult, audio_type, image_type
 from virtus.middleware import Capability, Middleware, Next
 from virtus.request import Request
-from virtus.tool import Tool
+from virtus.tool import Tool, failure
 
 
 @dataclass(frozen=True)
@@ -111,7 +110,7 @@ class Remote(Tool):
     @classmethod
     def of(cls, prefix: str, session: ClientSession, tool: types.Tool) -> "Remote":
         name = f"{prefix}__{tool.name}"
-        return cls(name, tool.description or "", BaseModel, session.call_tool, session, tool.name, tool.input_schema)
+        return cls(name, tool.description or "", session, tool.name, tool.input_schema)
 
     @property
     def schema(self) -> Mapping[str, object]:
@@ -121,7 +120,7 @@ class Remote(Tool):
         try:
             result = await self.session.call_tool(self.remote, json.loads(call.arguments or "{}"))
         except Exception as error:
-            return ToolResult(call.id, call.name, f"{type(error).__name__}: {error}", is_error=True)
+            return failure(call, error)
         if not isinstance(result, types.CallToolResult):
             return ToolResult(call.id, call.name, f"unsupported reply: {type(result).__name__}", is_error=True)
 
@@ -177,11 +176,8 @@ def _spec(server: Stdio | Http | str) -> Stdio | Http:
 
 
 def _media(data: str, mime: str) -> Image | Audio | None:
-    raw = b64decode(data)
-    match mime:
-        case "image/jpeg" | "image/png" | "image/gif" | "image/webp" as kind:
-            return Image(raw, kind)
-        case "audio/wav" | "audio/mpeg" | "audio/flac" | "audio/ogg" | "audio/aac" as kind:
-            return Audio(raw, kind)
-        case _:
-            return None
+    if kind := image_type(mime):
+        return Image(b64decode(data), kind)
+    if kind := audio_type(mime):
+        return Audio(b64decode(data), kind)
+    return None

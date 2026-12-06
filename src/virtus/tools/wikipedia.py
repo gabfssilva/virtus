@@ -2,8 +2,8 @@ from urllib.parse import quote, urlencode
 
 from pydantic import BaseModel
 
+from virtus.net import Net
 from virtus.tool import Tool, tool
-from virtus.tools.net import Net
 
 
 class Article(BaseModel):

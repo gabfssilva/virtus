@@ -99,6 +99,19 @@ def describe_websearch():
 
         assert (empty.content, failed.content) == ("No results.", "No results.")
 
+    async def it_reports_any_other_failure_as_an_error(monkeypatch: pytest.MonkeyPatch):
+        from ddgs.exceptions import DDGSException
+
+        def failing(self: object, query: str, **options: object) -> list[dict[str, object]]:
+            raise DDGSException("No results found: every engine answered 403")
+
+        monkeypatch.setattr(f"{ENGINE}.text", failing)
+
+        result = await websearch().execute(ToolCall("1", "websearch", '{"query": "qzxv"}'))
+
+        assert result.is_error
+        assert result.content == "DDGSException: No results found: every engine answered 403"
+
     async def it_passes_its_settings_to_ddgs(monkeypatch: pytest.MonkeyPatch):
         asked: list[tuple[str, dict[str, object]]] = []
         monkeypatch.setattr(f"{ENGINE}.text", _answering([], asked))

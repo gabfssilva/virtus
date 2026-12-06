@@ -10,7 +10,7 @@ by its owner, or is rebuilt from the history.
 
 import shutil
 from base64 import b64decode, b64encode
-from collections.abc import Sequence
+from collections.abc import Callable, Hashable, Sequence
 from pathlib import Path
 from typing import Annotated, Literal, Protocol, runtime_checkable
 from urllib.parse import quote, unquote
@@ -40,6 +40,11 @@ class Journal(Protocol):
     `children` lists the (agent name, conversation name) pairs directly under a thread.
     """
 
+    def key(self, path: Sequence[str]) -> Hashable:
+        """What the thread is stored under: handles whose keys are equal, through this journal or another one
+        over the same storage, are the same conversation and run one at a time."""
+        ...
+
     def read(self, path: Sequence[str]) -> tuple[Message, ...] | None: ...
 
     def write(self, path: Sequence[str], history: Sequence[Message]) -> None: ...
@@ -54,6 +59,9 @@ class MemoryJournal(Journal):
 
     def __init__(self) -> None:
         self._threads: dict[tuple[str, ...], tuple[Message, ...]] = {}
+
+    def key(self, path: Sequence[str]) -> Hashable:
+        return (self, *path)
 
     def read(self, path: Sequence[str]) -> tuple[Message, ...] | None:
         return self._threads.get(tuple(path))
@@ -77,6 +85,9 @@ class JsonJournal(Journal):
     def __init__(self, directory: str | Path) -> None:
         self.directory = Path(directory)
 
+    def key(self, path: Sequence[str]) -> Hashable:
+        return self._file(path).resolve()
+
     def read(self, path: Sequence[str]) -> tuple[Message, ...] | None:
         file = self._file(path)
         if not file.exists():
@@ -92,8 +103,12 @@ class JsonJournal(Journal):
         temporary.replace(file)
 
     def delete(self, path: Sequence[str]) -> None:
+        def missing(function: Callable[..., object], name: str, error: BaseException) -> None:
+            if not isinstance(error, FileNotFoundError):
+                raise error
+
         self._file(path).unlink(missing_ok=True)
-        shutil.rmtree(self._file(path).with_suffix(""), ignore_errors=True)
+        shutil.rmtree(self._file(path).with_suffix(""), onexc=missing)
 
     def children(self, path: Sequence[str]) -> tuple[tuple[str, str], ...]:
         folder = self._file(path).with_suffix("")
@@ -211,9 +226,16 @@ def _entry(message: Message) -> _User | _Assistant | _Tool:
             used = _Usage(input=usage.input, output=usage.output) if usage else None
             return _Assistant(content=content, tool_calls=tool_calls, images=_images(images), audio=spoken, usage=used)
         case ToolResult(call_id=call_id, name=name, content=content, is_error=is_error, images=images, audio=audio):
-            entry = _Tool(call_id=call_id, name=name, content=content, is_error=is_error, tools=list(message.tools))
-            attached = {"images": _images(images), "audio": _clips(audio), "files": _files(message.files)}
-            return entry.model_copy(update=attached)
+            return _Tool(
+                call_id=call_id,
+                name=name,
+                content=content,
+                is_error=is_error,
+                images=_images(images),
+                audio=_clips(audio),
+                files=_files(message.files),
+                tools=list(message.tools),
+            )
 
 
 def _message(entry: _User | _Assistant | _Tool) -> Message:

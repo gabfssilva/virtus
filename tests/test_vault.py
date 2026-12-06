@@ -26,6 +26,21 @@ def describe_secrets():
         assert seen == ["Bearer s3cret"]
         assert provider.requests[1].messages[-1] == ToolResult("call-0", "probe", "server saw Bearer {{secrets.api}}")
 
+    async def it_redacts_values_escaped_in_a_json_result():
+        @tool
+        def credentials() -> dict[str, str]:
+            """Show the credentials in use."""
+            return {"token": 'say "hi"\\now'}
+
+        provider = Scripted(calls(("credentials", {})), AssistantMessage("done"))
+
+        @agent(provider=provider, capabilities=[credentials, secrets(api='say "hi"\\now')])
+        async def chat(message: str) -> str: ...
+
+        await chat("go")
+
+        assert provider.requests[1].messages[-1] == ToolResult("call-0", "credentials", '{"token":"{{secrets.api}}"}')
+
     async def it_lists_the_names_and_descriptions_but_never_the_values():
         provider = Scripted(AssistantMessage("done"))
 

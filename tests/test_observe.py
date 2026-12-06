@@ -53,6 +53,19 @@ def describe_observe():
 
         assert out.getvalue().splitlines()[-1] == "└─ ✓ 5 chars · 2.0s · first token 1.0s · 120 in, 8 out · 4.0s total"
 
+    async def it_names_the_agents_it_can_dispatch_to(ticking: None):
+        @agent(provider=Scripted())
+        async def helper(question: str) -> str: ...
+
+        out = io.StringIO()
+
+        @agent(provider=Scripted(AssistantMessage("ok")), capabilities=[helper, observe(out, color=False)])
+        async def assistant(message: str) -> str: ...
+
+        await assistant.thread("u1")("hi")
+
+        assert out.getvalue().splitlines()[1] == "├─ Scripted · 1 msg · agents: helper"
+
     async def it_marks_tool_errors_and_shows_arguments(ticking: None):
         @tool
         def divide(a: int, b: int) -> float:

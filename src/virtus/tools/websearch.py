@@ -43,7 +43,7 @@ def websearch(
             )
             hits: Sequence[Hit] = adapter.validate_python(rows)
         except DDGSException as error:
-            if str(error).startswith("No results"):
+            if str(error) == "No results found.":  # ddgs's only way of saying so; any other message is a failure
                 return "No results."
             raise
         return "\n\n".join(hit.render() for hit in hits) or "No results."

@@ -11,13 +11,13 @@ import pytest
 from virtus import ToolCall
 from virtus.tools import http
 
-net = importlib.import_module("virtus.tools.net")
+net = importlib.import_module("virtus.net")
 
 
 class Server:
     """Stands in for `urlopen`: records requests; answers each with (status, content type, body) or raises the error."""
 
-    def __init__(self, *answers: tuple[int, str, bytes] | HTTPError) -> None:
+    def __init__(self, *answers: tuple[int, str, bytes] | Exception) -> None:
         self.answers = list(answers)
         self.requests: list[Request] = []
 
@@ -25,7 +25,7 @@ class Server:
     def __call__(self, request: Request, timeout: float):
         self.requests.append(request)
         answer = self.answers.pop(0)
-        if isinstance(answer, HTTPError):
+        if isinstance(answer, Exception):
             raise answer
         status, kind, body = answer
         yield _Reply(status, kind, body)
@@ -99,3 +99,24 @@ def describe_http():
 
         assert image.content.endswith("[image/png, 40 bytes]")
         assert text.content.endswith("x" * 10 + "\n… [truncated; 30 chars in total]")
+
+
+def describe_net():
+    async def it_retries_a_rate_limited_get_but_never_a_post(monkeypatch: pytest.MonkeyPatch):
+        def limited() -> HTTPError:
+            return HTTPError("https://example.com", 429, "Too Many Requests", Message(), BytesIO(b"slow down"))
+
+        server = Server(limited(), (200, "text/plain", b"ok"), limited())
+        monkeypatch.setattr(net, "urlopen", server)
+        monkeypatch.setattr(net.time, "sleep", lambda seconds: None)
+
+        got = await http().execute(ToolCall("c", "http", json.dumps({"url": "https://example.com"})))
+        posted = {"url": "https://example.com", "method": "POST", "body": "x"}
+        sent = await http().execute(ToolCall("c", "http", json.dumps(posted)))
+
+        assert (got.content, sent.content) == ("HTTP 200\ncontent-type: text/plain\n\nok", "HTTP 429\n\nslow down")
+        assert [r.get_method() for r in server.requests] == ["GET", "GET", "POST"]
+
+    def it_refuses_negative_retries():
+        with pytest.raises(ValueError, match="retries must be at least 0"):
+            net.Net(retries=-1)

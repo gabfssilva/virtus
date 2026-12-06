@@ -1,13 +1,13 @@
 import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Final, overload
+from typing import Final, TypedDict, Unpack, overload
 from uuid import uuid4
 
 from pydantic import BaseModel
 
 from virtus.capability import flatten
-from virtus.dispatch import Target, dispatching
+from virtus.dispatch import Dispatch, Target, dispatching
 from virtus.journal import Journal, MemoryJournal
 from virtus.message import Audio, File, Image, UserMessage, placeholder
 from virtus.middleware import Capability, Middleware
@@ -17,11 +17,15 @@ from virtus.thread import Conversation, Thread
 from virtus.tool import parameters_model
 
 
-class Unset:
-    """Marks a `replace` setting to keep."""
+class Options(TypedDict, total=False):
+    """An agent's settings besides its template, output and provider; see `Agent`."""
 
-
-UNSET: Final = Unset()
+    name: str | None
+    description: str | None
+    system: str
+    capabilities: Sequence[Capability | Middleware]
+    journal: Journal | None
+    dispatch: Dispatch
 
 
 class Agent[**P, R](Capability):
@@ -36,7 +40,7 @@ class Agent[**P, R](Capability):
     the calling model addresses it by name for a one-off request, or as `name:thread` to keep a
     conversation going, and passes the template's arguments, which format the message exactly as a
     direct call does. Those threads, one-off requests included, live under the caller's thread in its
-    journal, so separate conversations never share them.
+    journal, so separate conversations never share them. `dispatch` sets how this agent offers its own targets.
     """
 
     def __init__(
@@ -50,6 +54,7 @@ class Agent[**P, R](Capability):
         system: str = "",
         capabilities: Sequence[Capability | Middleware] = (),
         journal: Journal | None = None,
+        dispatch: Dispatch = Dispatch(),
     ) -> None:
         signature = inspect.signature(template)
 
@@ -59,10 +64,11 @@ class Agent[**P, R](Capability):
         self.system = system
         self.journal: Journal = journal or MemoryJournal()
         """Where every thread of this agent keeps its history; direct one-off calls are never written to it."""
+        self.dispatch = dispatch
         self.output: Final[Output[R]] = output
         self.capabilities: Final[tuple[Capability | Middleware, ...]] = tuple(capabilities)
-        self.chain: tuple[Middleware, ...] = flatten(capabilities)
-        """Middleware applied around each step of a run, outermost first."""
+        self.chain: tuple[Middleware, ...] = (*flatten(capabilities), *dispatch.middleware())
+        """Middleware applied around each step of a run, outermost first; the `dispatch` tool is offered last."""
         self.parameters: type[BaseModel] = parameters_model(template)
         self._template = template
         self._signature = signature
@@ -74,35 +80,21 @@ class Agent[**P, R](Capability):
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
         return Thread(self)(*args, **kwargs)
 
-    def replace(
-        self,
-        *,
-        provider: Provider | Unset = UNSET,
-        name: str | Unset = UNSET,
-        description: str | Unset = UNSET,
-        system: str | Unset = UNSET,
-        capabilities: Sequence[Capability | Middleware] | Unset = UNSET,
-        journal: Journal | Unset = UNSET,
-    ) -> "Agent[P, R]":
+    def replace(self, *, provider: Provider | None = None, **changes: Unpack[Options]) -> "Agent[P, R]":
         """A copy with these settings changed; same template and output mode, and the same journal unless
         one is given, so both see the same threads.
 
         `capabilities` replaces the whole list; `extend` appends to it.
         """
-
-        def pick[T](value: T | Unset, current: T) -> T:
-            return current if isinstance(value, Unset) else value
-
-        return Agent(
-            self._template,
-            output=self.output,
-            provider=pick(provider, self.provider),
-            name=pick(name, self.name),
-            description=pick(description, self.description),
-            system=pick(system, self.system),
-            capabilities=pick(capabilities, self.capabilities),
-            journal=pick(journal, self.journal),
+        current = Options(
+            name=self.name,
+            description=self.description,
+            system=self.system,
+            capabilities=self.capabilities,
+            journal=self.journal,
+            dispatch=self.dispatch,
         )
+        return Agent(self._template, output=self.output, provider=provider or self.provider, **(current | changes))
 
     def extend(self, *capabilities: Capability | Middleware) -> "Agent[P, R]":
         """A copy with these capabilities appended after the current ones."""
@@ -138,40 +130,19 @@ class Agent[**P, R](Capability):
         return (dispatching(Target(self, conversation)),)
 
 
-def agent(
-    *,
-    provider: Provider,
-    name: str | None = None,
-    description: str | None = None,
-    system: str = "",
-    capabilities: Sequence[Capability | Middleware] = (),
-    journal: Journal | None = None,
-) -> "Decorator":
+def agent(*, provider: Provider, **options: Unpack[Options]) -> "Decorator":
     """Turn an async template function into an `Agent`; see `virtus.output` for the return types."""
-    return Decorator(provider, name, description, system, capabilities, journal)
+    return Decorator(provider, options)
 
 
 @dataclass(frozen=True)
 class Decorator:
     provider: Provider
-    name: str | None
-    description: str | None
-    system: str
-    capabilities: Sequence[Capability | Middleware]
-    journal: Journal | None
+    options: Options
 
     @overload
     def __call__[**P, T](self, template: Callable[P, Awaitable[AsyncIterator[T]]]) -> Agent[P, AsyncIterator[T]]: ...
     @overload
     def __call__[**P, Out](self, template: Callable[P, Awaitable[Out]]) -> Agent[P, Awaitable[Out]]: ...
     def __call__[**P](self, template: Callable[P, Awaitable[object]]) -> Agent[P, object]:
-        return Agent(
-            template,
-            output=output(template),
-            provider=self.provider,
-            name=self.name,
-            description=self.description,
-            system=self.system,
-            capabilities=self.capabilities,
-            journal=self.journal,
-        )
+        return Agent(template, output=output(template), provider=self.provider, **self.options)

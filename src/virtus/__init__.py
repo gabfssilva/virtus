@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING
 from virtus.agent import Agent, agent
 from virtus.capability import Capabilities, context, on_input, on_message
 from virtus.compaction import compaction
+from virtus.dispatch import Dispatch
 from virtus.journal import Journal, JsonJournal, MemoryJournal
 from virtus.knowledge import Document, Passage, Store, knowledge, memory
 from virtus.lazy import lazy
@@ -33,7 +34,7 @@ from virtus.output import Snapshot
 from virtus.provider import Embedder, LiveProvider, Provider, Session
 from virtus.request import Request
 from virtus.thread import Conversation, Thread
-from virtus.tool import Tool, tool
+from virtus.tool import FunctionTool, Tool, tool
 from virtus.vault import secrets
 from virtus.workspace import workspace
 
@@ -50,11 +51,13 @@ __all__ = [
     "Capability",
     "Conversation",
     "Delta",
+    "Dispatch",
     "Document",
     "Embedder",
     "Event",
     "File",
     "FileType",
+    "FunctionTool",
     "Http",
     "Image",
     "ImageType",

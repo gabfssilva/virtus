@@ -30,6 +30,7 @@ from openai.types.realtime.realtime_session_create_request_param import Realtime
 from openai.types.realtime.realtime_tools_config_param import RealtimeToolsConfigParam
 
 from virtus.message import (
+    RATE,
     AssistantMessage,
     Audio,
     AudioDelta,
@@ -45,7 +46,7 @@ from virtus.message import (
 from virtus.provider import Session
 from virtus.tool import Tool
 
-PCM = AudioPCM(type="audio/pcm", rate=24000)
+PCM = AudioPCM(type="audio/pcm", rate=RATE)
 
 
 class RealtimeSession(Session):
@@ -54,7 +55,9 @@ class RealtimeSession(Session):
         self._voice = voice
         self._configured: RealtimeSessionCreateRequestParam | None = None
         self._reply: str | None = None
-        """Id of the assistant item being spoken, the only one the server lets us truncate."""
+        """Id of the assistant item spoken in the latest reply, the only one the server lets us truncate."""
+        self._generating = False
+        """Whether the server has yet to finish the latest reply: only then is there anything to cancel."""
 
     async def open(self) -> None:
         """Turn server speech detection off before any audio arrives; OpenAI's sessions start with it on."""
@@ -75,6 +78,7 @@ class RealtimeSession(Session):
 
     async def respond(self, system: str, tools: Sequence[Tool]) -> AsyncIterator[Delta | AssistantMessage]:
         await self._configure(system, tools)
+        self._reply, self._generating = None, True
         await self._connection.response.create()
 
         usage: Usage | None = None
@@ -98,6 +102,7 @@ class RealtimeSession(Session):
                 case RealtimeErrorEvent(error=error) if error.code != "response_cancel_not_active":
                     raise RuntimeError(f"realtime {error.code or error.type}: {error.message}")
                 case ResponseDoneEvent(response=response):
+                    self._generating = False
                     if response.status == "failed":
                         raise RuntimeError(f"the reply failed: {response.status_details!r}")
                     if response.usage:
@@ -116,9 +121,11 @@ class RealtimeSession(Session):
         await self._connection.conversation.item.create(item=item)
 
     async def interrupt(self, heard_ms: int) -> None:
-        """The model finishes generating long before playback ends, so the cancel usually finds nothing to
-        stop and the server says so; that error is ignored in `respond`. The truncation is what matters."""
-        await self._connection.response.cancel()
+        """The model usually finishes generating long before playback ends, so the truncation is what matters.
+        The cancel goes only while the reply is unfinished; it can still cross the server's `response.done`,
+        and the error the server answers with then is ignored in `respond`."""
+        if self._generating:
+            await self._connection.response.cancel()
         if self._reply:
             item = self._connection.conversation.item
             await item.truncate(item_id=self._reply, content_index=0, audio_end_ms=heard_ms)

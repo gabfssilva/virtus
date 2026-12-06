@@ -3,9 +3,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from virtus.message import File
+from virtus.net import Net, clip
 from virtus.pdfs import Reader
 from virtus.tool import Tool, tool
-from virtus.tools.net import Net, clip
 
 
 def pdf(*, net: Net = Net(), reader: Reader = Reader(), max_chars: int = 20_000) -> Tool:

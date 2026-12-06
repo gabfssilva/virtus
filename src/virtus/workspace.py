@@ -7,15 +7,21 @@ from pathlib import Path
 
 from virtus.message import Event
 from virtus.middleware import Middleware, Next
-from virtus.request import Request
+from virtus.net import clip
+from virtus.request import Request, fill, paragraphs
 from virtus.tool import tool
 
+NOTE = "Your {name} is a folder of files you reach with the {name}__* tools; paths are relative to its root."
 
-def workspace(path: str | Path, *, name: str = "workspace", max_chars: int = 20_000, max_hits: int = 50) -> Middleware:
-    """Give the agent the files under `path` through `{name}_read`, `_write`, `_edit`, `_list` and `_search`.
 
-    Paths in tool calls are relative to `path`; one that resolves outside it is refused. Hidden entries
-    are skipped by `list` and `search`.
+def workspace(
+    path: str | Path, *, name: str = "workspace", max_chars: int = 20_000, max_hits: int = 50, note: str = NOTE
+) -> Middleware:
+    """Give the agent the files under `path` through `{name}__read`, `__write`, `__edit`, `__list` and `__search`.
+
+    Paths in tool calls are relative to `path`; one that resolves outside it, through `..` or a link, is
+    refused, and `search` skips such files. Hidden entries are skipped by `list` and `search`. `note` goes in
+    the system prompt, `{name}` in it standing for the name.
     """
     root = Path(path).resolve()
 
@@ -27,8 +33,7 @@ def workspace(path: str | Path, *, name: str = "workspace", max_chars: int = 20_
 
     def read(path: str) -> str:
         """Read a text file."""
-        text = locate(path).read_text()
-        return text if len(text) <= max_chars else f"{text[:max_chars]}\n… [truncated; {len(text)} chars in total]"
+        return clip(locate(path).read_text(), max_chars)
 
     def write(path: str, content: str) -> str:
         """Create or overwrite a file, creating its folders as needed."""
@@ -62,7 +67,8 @@ def workspace(path: str | Path, *, name: str = "workspace", max_chars: int = 20_
         hits: list[str] = []
         for file in sorted(locate(path).rglob("*")):
             relative = file.relative_to(root)
-            if not file.is_file() or any(part.startswith(".") for part in relative.parts):
+            hidden = any(part.startswith(".") for part in relative.parts)
+            if hidden or not file.is_file() or not file.resolve().is_relative_to(root):
                 continue
             try:
                 lines = file.read_text().splitlines()
@@ -76,16 +82,16 @@ def workspace(path: str | Path, *, name: str = "workspace", max_chars: int = 20_
         return "\n".join(hits) or "No matches."
 
     tools = (
-        tool(read, name=f"{name}_read"),
-        tool(write, name=f"{name}_write"),
-        tool(edit, name=f"{name}_edit"),
-        tool(listing, name=f"{name}_list"),
-        tool(search, name=f"{name}_search"),
+        tool(read, name=f"{name}__read"),
+        tool(write, name=f"{name}__write"),
+        tool(edit, name=f"{name}__edit"),
+        tool(listing, name=f"{name}__list"),
+        tool(search, name=f"{name}__search"),
     )
-    note = f"Your {name} is a folder of files you reach with the {name}_* tools; paths are relative to its root."
+    described = fill(note, name=name)
 
     async def provide(request: Request, next: Next) -> AsyncIterator[Event]:
-        system = "\n\n".join(part for part in (request.system, note) if part)
+        system = paragraphs(request.system, described)
         async for event in next(replace(request, system=system, tools=(*request.tools, *tools))):
             yield event
 

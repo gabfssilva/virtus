@@ -77,4 +77,4 @@ line-length = 120
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.ruff.lint.flake8-bugbear]
-extend-immutable-calls = ["virtus.tools.net.Net", "virtus.pdfs.Reader", "virtus.lazy.Ranking"]
+extend-immutable-calls = ["virtus.net.Net", "virtus.pdfs.Reader", "virtus.lazy.Ranking", "virtus.dispatch.Dispatch", "virtus.knowledge.Texts"]

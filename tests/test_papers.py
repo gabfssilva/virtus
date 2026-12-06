@@ -1,18 +1,14 @@
-import importlib
 import json
-from contextlib import contextmanager
 from email.message import Message
-from io import BytesIO
 from urllib.error import HTTPError
-from urllib.request import Request
 
 import pytest
 
+from tests.test_http import Server, net
 from virtus import ToolCall
 from virtus.tools import Paper, arxiv, openalex
 
-net = importlib.import_module("virtus.tools.net")
-
+ATOM = "application/atom+xml"
 FEED = b"""<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <entry>
@@ -43,32 +39,14 @@ WORKS = {
 }
 
 
-class Fetch:
-    """Stands in for `urlopen`: records urls, answers each from a queue, raising the entries that are exceptions."""
-
-    def __init__(self, *answers: bytes | Exception) -> None:
-        self.answers = list(answers)
-        self.urls: list[str] = []
-        self.requests: list[Request] = []
-
-    @contextmanager
-    def __call__(self, request: Request, timeout: float):
-        self.urls.append(request.full_url)
-        self.requests.append(request)
-        answer = self.answers.pop(0)
-        if isinstance(answer, Exception):
-            raise answer
-        yield BytesIO(answer)
-
-
 def describe_arxiv():
     async def it_requires_every_word_and_reads_the_feed(monkeypatch: pytest.MonkeyPatch):
-        fetch = Fetch(FEED)
+        fetch = Server((200, ATOM, FEED))
         monkeypatch.setattr(net, "urlopen", fetch)
 
         result = await arxiv().execute(ToolCall("1", "arxiv", '{"query": "LLM imputation", "count": 2}'))
 
-        assert fetch.urls == [
+        assert [r.full_url for r in fetch.requests] == [
             "https://export.arxiv.org/api/query?search_query=all%3ALLM+AND+all%3Aimputation&max_results=2&sortBy=relevance"
         ]
         assert json.loads(result.content) == [
@@ -83,20 +61,20 @@ def describe_arxiv():
 
     async def it_retries_once_after_a_pause_when_rate_limited(monkeypatch: pytest.MonkeyPatch):
         limited = HTTPError("u", 429, "Too Many Requests", Message(), None)
-        fetch = Fetch(limited, FEED)
+        fetch = Server(limited, (200, ATOM, FEED))
         paused: list[float] = []
         monkeypatch.setattr(net, "urlopen", fetch)
         monkeypatch.setattr(net.time, "sleep", paused.append)
 
         result = await arxiv().execute(ToolCall("1", "arxiv", '{"query": "LLM"}'))
 
-        assert len(fetch.urls) == 2
+        assert len(fetch.requests) == 2
         assert paused == [3]
         assert not result.is_error
 
     async def it_takes_the_retries_pause_and_user_agent(monkeypatch: pytest.MonkeyPatch):
         limited = HTTPError("u", 429, "Too Many Requests", Message(), None)
-        fetch = Fetch(limited, limited, FEED)
+        fetch = Server(limited, limited, (200, ATOM, FEED))
         paused: list[float] = []
         monkeypatch.setattr(net, "urlopen", fetch)
         monkeypatch.setattr(net.time, "sleep", paused.append)
@@ -109,7 +87,7 @@ def describe_arxiv():
         assert fetch.requests[0].get_header("User-agent") == "me"
 
     async def it_gives_up_on_other_errors(monkeypatch: pytest.MonkeyPatch):
-        fetch = Fetch(HTTPError("u", 500, "Server Error", Message(), None))
+        fetch = Server(HTTPError("u", 500, "Server Error", Message(), None))
         monkeypatch.setattr(net, "urlopen", fetch)
 
         result = await arxiv().execute(ToolCall("1", "arxiv", '{"query": "LLM"}'))
@@ -120,13 +98,13 @@ def describe_arxiv():
 
 def describe_openalex():
     async def it_rebuilds_abstracts_and_sends_the_key_when_set(monkeypatch: pytest.MonkeyPatch):
-        fetch = Fetch(json.dumps(WORKS).encode())
+        fetch = Server((200, "application/json", json.dumps(WORKS).encode()))
         monkeypatch.setattr(net, "urlopen", fetch)
         monkeypatch.setenv("OPENALEX_API_KEY", "oa-key")
 
         result = await openalex().execute(ToolCall("1", "openalex", '{"query": "LLM imputation"}'))
 
-        [url] = fetch.urls
+        [url] = [r.full_url for r in fetch.requests]
         assert url.startswith("https://api.openalex.org/works?search=LLM+imputation&per-page=5&select=")
         assert url.endswith("&api_key=oa-key")
         first, second = json.loads(result.content)
@@ -145,11 +123,11 @@ def describe_openalex():
         assert second["summary"] == "(no abstract)"
 
     async def it_goes_without_a_key(monkeypatch: pytest.MonkeyPatch):
-        fetch = Fetch(json.dumps({"results": []}).encode())
+        fetch = Server((200, "application/json", json.dumps({"results": []}).encode()))
         monkeypatch.setattr(net, "urlopen", fetch)
         monkeypatch.delenv("OPENALEX_API_KEY", raising=False)
 
         result = await openalex().execute(ToolCall("1", "openalex", '{"query": "x"}'))
 
-        assert "api_key" not in fetch.urls[0]
+        assert "api_key" not in fetch.requests[0].full_url
         assert result.content == "[]"

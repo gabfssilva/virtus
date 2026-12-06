@@ -1,15 +1,10 @@
-import importlib
 import json
-from contextlib import contextmanager
-from io import BytesIO
-from urllib.request import Request
 
 import pytest
 
+from tests.test_http import Server, net
 from virtus import ToolCall
 from virtus.tools import Article, wikipedia
-
-net = importlib.import_module("virtus.tools.net")
 
 SEARCH = json.dumps({"pages": [{"id": 1, "key": "Honey_bee", "title": "Honey bee"}]}).encode()
 SUMMARY = json.dumps(
@@ -21,20 +16,9 @@ SUMMARY = json.dumps(
 ).encode()
 
 
-class Fetch:
-    def __init__(self, *answers: bytes) -> None:
-        self.answers = list(answers)
-        self.requests: list[Request] = []
-
-    @contextmanager
-    def __call__(self, request: Request, timeout: float):
-        self.requests.append(request)
-        yield BytesIO(self.answers.pop(0))
-
-
 def describe_wikipedia():
     async def it_searches_then_summarizes_each_page(monkeypatch: pytest.MonkeyPatch):
-        fetch = Fetch(SEARCH, SUMMARY)
+        fetch = Server((200, "application/json", SEARCH), (200, "application/json", SUMMARY))
         monkeypatch.setattr(net, "urlopen", fetch)
 
         result = await wikipedia().execute(ToolCall("c", "wikipedia", json.dumps({"query": "honey bee", "count": 1})))
@@ -53,7 +37,7 @@ def describe_wikipedia():
         ]
 
     async def it_uses_the_requested_edition(monkeypatch: pytest.MonkeyPatch):
-        fetch = Fetch(json.dumps({"pages": []}).encode())
+        fetch = Server((200, "application/json", json.dumps({"pages": []}).encode()))
         monkeypatch.setattr(net, "urlopen", fetch)
 
         result = await wikipedia().execute(ToolCall("c", "wikipedia", json.dumps({"query": "abelha", "lang": "pt"})))

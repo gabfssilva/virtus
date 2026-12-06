@@ -7,6 +7,7 @@ from time import perf_counter
 from typing import TextIO
 
 from virtus.message import (
+    RATE,
     AssistantMessage,
     AudioDelta,
     Event,
@@ -106,6 +107,8 @@ class _Run:
         tools = f" · tools: {', '.join(t.name for t in request.tools)}" if request.tools else ""
         if request.deferred:
             tools += f" · {len(request.loaded)}/{len(request.deferred)} deferred tools loaded"
+        if request.targets:
+            tools += f" · agents: {', '.join(t.agent.name for t in request.targets)}"
         count = _plural(len(request.messages), "msg")
         self.console.line(f"├─ {request.provider!r} · {count}{self.console.dim(tools)}")
 
@@ -133,7 +136,7 @@ class _Run:
                 else:
                     size = f"{len(content)} chars" if content else ""
                     if self.heard:
-                        size = f"{size} · ♪ {self.heard / 48_000:.1f}s".lstrip(" ·")  # 24 kHz, 16-bit mono
+                        size = f"{size} · ♪ {self.heard / (2 * RATE):.1f}s".lstrip(" ·")  # 16-bit samples
                     total = f"{perf_counter() - self.started:.1f}s total"
                     detail = " · ".join(part for part in (size, f"{elapsed}{first}", total) if part)
                     console.line(f"└─ {console.green('✓')} {console.dim(detail)}")

@@ -6,8 +6,8 @@ from xml.etree import ElementTree
 
 from pydantic import BaseModel
 
+from virtus.net import Net
 from virtus.tool import Tool, tool
-from virtus.tools.net import Net
 
 ATOM = {"a": "http://www.w3.org/2005/Atom"}
 

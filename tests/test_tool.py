@@ -100,6 +100,16 @@ def describe_tool():
 
             assert result == ToolResult("1", "explode", "ValueError: boom", is_error=True)
 
+        async def it_reports_results_it_cannot_serialize_as_error_results():
+            @tool
+            def opaque() -> object:
+                return object()
+
+            result = await opaque.execute(ToolCall("1", "opaque", "{}"))
+
+            assert result.is_error
+            assert result.content.startswith("PydanticSerializationError")
+
         async def it_reports_invalid_arguments_as_error_results():
             @tool
             def double(n: int) -> int:

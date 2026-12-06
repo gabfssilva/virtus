@@ -6,29 +6,31 @@ allows, the agent searches first and then reads: BM25 with no dependencies, or b
 an `Embedder` is given. Search and reading go by passages, so a long document (a PDF, say) is
 found by the part that matters and read a part at a time.
 
-`knowledge(...)` is read-only material the developer provides; `memory(...)` is the same store
-with tools for the agent to write and delete entries, so it persists across conversations.
+`knowledge(...)` is material the developer provides, to which the agent can add documents from the web;
+`memory(...)` is the same store with tools for the agent to write and delete its own notes, so they persist
+across conversations.
 """
 
 import hashlib
 import json
 import math
 import re
-from collections import Counter
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import TypedDict, Unpack
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
+from virtus import bm25
 from virtus.message import Event
 from virtus.middleware import Middleware, Next
+from virtus.net import Net, readable
 from virtus.pdfs import Reader
 from virtus.provider import Embedder
-from virtus.request import Request
+from virtus.request import Request, fill, paragraphs
 from virtus.tool import Tool, tool
 
 
@@ -105,18 +107,7 @@ class Store:
         self._pdf = lru_cache(maxsize=cache)(extract)
 
     def documents(self) -> tuple[Document, ...]:
-        def under(root: Path) -> Iterator[Document]:
-            if root.is_file():
-                yield self.load(root, root.name)
-            elif root.is_dir():
-                for file in sorted(root.rglob("*")):
-                    if file.suffix in self.suffixes:
-                        try:
-                            yield self.load(file, str(file.relative_to(root)))
-                        except (FileNotFoundError, IsADirectoryError):
-                            continue  # deleted, or a directory named like a file, while listing
-
-        return tuple(d for root in self.roots for d in under(root))
+        return tuple(d for root in self.roots for d in self._under(root))
 
     def passages(self) -> tuple[Passage, ...]:
         return tuple(p for d in self.documents() for p in _passages(d, self.passage, self.overlap))
@@ -143,32 +134,34 @@ class Store:
 
     async def search(self, query: str, limit: int = 5) -> list[Passage]:
         """The `limit` passages nearest the query: by cosine with an embedder, else by BM25 over title and text."""
-        passages = self.passages()
-        if self.embedder is None:
-            return _bm25(passages, query, limit, self.k1, self.b)
+        embedder = self.embedder
+        if embedder is None:
+            return _bm25(self.passages(), query, limit, self.k1, self.b)
 
-        [vector] = await self.embedder.embed([query], "query")
-        vectors = [v for root in self.roots for v in await self._vectors(root, len(vector))]
-        ranked = sorted(zip(map(lambda v: _cosine(vector, v), vectors), passages, strict=True), key=lambda p: -p[0])
+        [vector] = await embedder.embed([query], "query")
+        indexed: dict[Path, list[Passage]] = {}
+        for root in self.roots:
+            index = (root if root.is_dir() else root.parent) / self.index
+            passages = (p for d in self._under(root) for p in _passages(d, self.passage, self.overlap))
+            indexed.setdefault(index, []).extend(passages)
+
+        ranked: list[tuple[float, Passage]] = []
+        for index, passages in indexed.items():
+            vectors = await _vectors(embedder, index, passages, len(vector))
+            ranked += zip(map(partial(_cosine, vector), vectors), passages, strict=True)
+        ranked.sort(key=lambda pair: -pair[0])
         return [passage for _, passage in ranked[:limit]]
 
-    async def _vectors(self, root: Path, size: int) -> list[list[float]]:
-        """The vectors of the passages under `root`, from its index where the text hasn't changed."""
-        assert self.embedder is not None
-        passages = [p for p in self.passages() if p.document.path == root or p.document.path.is_relative_to(root)]
-        index = (root if root.is_dir() else root.parent) / self.index
-        cached = _INDEX.validate_json(index.read_bytes()) if index.exists() else {}
-        keys = [_digest(p) for p in passages]
-        kept = {k: v for k, v in cached.items() if k in keys and len(v) == size}
-
-        missing = [(k, p) for k, p in zip(keys, passages, strict=True) if k not in kept]
-        if missing:
-            fresh = await self.embedder.embed([_text(p) for _, p in missing], "document")
-            kept |= {k: v for (k, _), v in zip(missing, fresh, strict=True)}
-        if kept != cached:
-            index.parent.mkdir(parents=True, exist_ok=True)
-            index.write_text(json.dumps(kept))
-        return [kept[k] for k in keys]
+    def _under(self, root: Path) -> Iterator[Document]:
+        if root.is_file():
+            yield self.load(root, root.name)
+        elif root.is_dir():
+            for file in sorted(root.rglob("*")):
+                if file.suffix in self.suffixes:
+                    try:
+                        yield self.load(file, str(file.relative_to(root)))
+                    except (FileNotFoundError, IsADirectoryError):
+                        continue  # deleted, or a directory named like a file, while listing
 
 
 class Options(TypedDict, total=False):
@@ -186,7 +179,29 @@ class Options(TypedDict, total=False):
 
 
 KNOWLEDGE = "Reference material you can rely on."
-MEMORY = "Notes you kept from earlier conversations. Save new ones with {name}_remember."
+INGESTED = "ingested"
+MEMORY = "Notes you kept from earlier conversations. Save new ones with {name}__remember."
+
+
+@dataclass(frozen=True)
+class Texts:
+    """What the agent reads about a knowledge base besides its intro: the prompt section's body, by size, and
+    the tools' descriptions. `{name}` stands for the base's name and `{count}` for its number of entries."""
+
+    empty: str = "(nothing yet)"
+    index: str = "Read an entry with {name}__read."
+    entries: str = "{count} entries. Find the relevant ones with {name}__search, then {name}__read them."
+    read: str = "Read one entry of {name} by id; a long one a passage (`id#n`) at a time."
+    meaning: str = "Search {name} by meaning; returns ids to read."
+    keywords: str = "Search {name} by keywords; returns ids to read."
+    unmatched: str = "No matches."
+    add: str = (
+        "Fetch a web page, text or PDF and keep it in {name}, here and in later conversations. "
+        "A document of the same title and type is replaced."
+    )
+    remove: str = "Take a document added with {name}__add out of {name}, by id."
+    remember: str = "Save something worth knowing in later conversations. The same title overwrites the note."
+    forget: str = "Delete a note by id."
 
 
 def knowledge(
@@ -197,27 +212,40 @@ def knowledge(
     chars_per_token: int = 4,
     hits: int = 5,
     snippet: int = 160,
+    ingest: str | None = INGESTED,
+    net: Net = Net(),
+    texts: Texts = Texts(),
     **options: Unpack[Options],
 ) -> Middleware:
-    """Let the agent consult `.md`, `.txt` and `.pdf` files, or whole directories of them, read-only.
+    """Let the agent consult `.md`, `.txt` and `.pdf` files, or whole directories of them, and add documents
+    from the web.
 
     `name` prefixes the tools and the section in the system prompt, so two knowledge bases can
-    coexist; `intro` opens that section. `max_tokens` (estimated as `chars_per_token` characters each)
+    coexist; `intro` opens that section, `{name}` in it standing for the name, and `texts` are the rest of
+    what the agent reads. `max_tokens` (estimated as `chars_per_token` characters each)
     is how much of the prompt the content, or failing that the index, may take before the agent has to
     read or search instead. A search lists `hits` passages, each with its first `snippet` characters.
     `options` go to the `Store`: an `embedder` makes the search semantic, `passage` and `overlap` size
     the parts it goes by.
+
+    With `ingest`, the folder of that name inside the first directory among `paths` holds what the agent
+    adds with `{name}__add` (a page as markdown, a PDF as it came, fetched through `net`) and takes out with
+    `{name}__remove`; the files the developer put there are out of its reach. `None`, or no directory among
+    `paths`, leaves the knowledge read-only. A path that does not exist yet counts as a directory unless it
+    is named like a document.
     """
-    return _consult(
-        Store(*map(Path, paths), **options),
-        name,
-        intro,
-        max_tokens,
-        chars_per_token,
-        hits,
-        snippet,
-        manage=(),
-    )
+    roots = tuple(map(Path, paths))
+    store = Store(*roots, **options)
+
+    def directory(root: Path) -> bool:
+        return root.is_dir() if root.exists() else root.suffix not in store.suffixes
+
+    home = next(filter(directory, roots), None)
+    if ingest is None or home is None:
+        manage: tuple[Tool, ...] = ()
+    else:
+        manage = _ingesting(store, home, home / ingest, name, net, texts)
+    return _consult(store, name, intro, max_tokens, chars_per_token, hits, snippet, texts, manage=manage)
 
 
 def memory(
@@ -229,42 +257,35 @@ def memory(
     chars_per_token: int = 4,
     hits: int = 5,
     snippet: int = 160,
+    texts: Texts = Texts(),
     **options: Unpack[Options],
 ) -> Middleware:
     """Give the agent a directory of markdown notes it writes and reads back in later conversations.
 
     Each note is a file named after its title, with the title and creation time in frontmatter.
-    Notes are plain files, so they can be read and edited by hand. `{name}` in `intro` is the name;
-    the other arguments are those of `knowledge`.
+    Notes are plain files, so they can be read and edited by hand. The arguments are those of `knowledge`.
     """
     root = Path(path)
     store = Store(root, **options)
 
     def remember(title: str, content: str) -> str:
-        """Save something worth knowing in later conversations. The same title overwrites the note."""
         root.mkdir(parents=True, exist_ok=True)
         file = root / f"{_slug(title)}.md"
         created = datetime.now(UTC).isoformat(timespec="seconds")
-        file.write_text(f"---\ntitle: {title}\ncreated: {created}\n---\n\n{content.strip()}\n")
+        file.write_text(_frontmatter({"title": title, "created": created}, content))
         return f"saved as {file.name}"
 
     def forget(id: str) -> str:
-        """Delete a note by id."""
         if (document := store.read(id)) is None:
             raise FileNotFoundError(f"no note {id!r}")
         document.path.unlink()
         return f"deleted {id}"
 
-    return _consult(
-        store,
-        name,
-        intro.format(name=name),
-        max_tokens,
-        chars_per_token,
-        hits,
-        snippet,
-        manage=(tool(remember, name=f"{name}_remember"), tool(forget, name=f"{name}_forget")),
+    manage = (
+        tool(remember, name=f"{name}__remember", description=fill(texts.remember, name=name)),
+        tool(forget, name=f"{name}__forget", description=fill(texts.forget, name=name)),
     )
+    return _consult(store, name, intro, max_tokens, chars_per_token, hits, snippet, texts, manage=manage)
 
 
 def _consult(
@@ -275,11 +296,11 @@ def _consult(
     chars_per_token: int,
     hits: int,
     snippet: int,
+    texts: Texts,
     *,
     manage: tuple[Tool, ...],
 ) -> Middleware:
     def read(id: str) -> str:
-        """A long entry is read a passage at a time: its id alone gives the first, `id#n` the n-th."""
         passages = {p.id: p for p in store.passages()}
         if (passage := passages.get(id) or passages.get(f"{id}#1")) is None:
             raise FileNotFoundError(f"no entry {id!r}")
@@ -292,12 +313,12 @@ def _consult(
     async def search(query: str) -> str:
         found = await store.search(query, hits)
         lines = (f"- {p.id}: {p.document.title}\n  {_snippet(p.content, snippet)}" for p in found)
-        return "\n".join(lines) or "No matches."
+        return "\n".join(lines) or texts.unmatched
 
-    how = "by meaning" if store.embedder else "by keywords"
-    reading = f"Read one entry of {name} by id; a long one a passage (`id#n`) at a time."
-    reader = tool(read, name=f"{name}_read", description=reading)
-    searcher = tool(search, name=f"{name}_search", description=f"Search {name} {how}; returns ids to read.")
+    reader = tool(read, name=f"{name}__read", description=fill(texts.read, name=name))
+    how = texts.meaning if store.embedder else texts.keywords
+    searcher = tool(search, name=f"{name}__search", description=fill(how, name=name))
+    heading = paragraphs(f"## {name}", fill(intro, name=name))
 
     async def consult(request: Request, next: Next) -> AsyncIterator[Event]:
         documents = store.documents()
@@ -305,20 +326,47 @@ def _consult(
         index = "\n".join(f"- {d.id}: {d.title}" for d in documents)
 
         if len(full) // chars_per_token <= max_tokens:
-            body, tools = full or "(nothing yet)", manage
+            body, tools = full or texts.empty, manage
         elif len(index) // chars_per_token <= max_tokens:
-            body, tools = f"{index}\n\nRead an entry with {name}_read.", (reader, *manage)
+            body, tools = paragraphs(index, fill(texts.index, name=name)), (reader, *manage)
         else:
-            body = f"{len(documents)} entries. Find the relevant ones with {name}_search, then {name}_read them."
-            tools = (searcher, reader, *manage)
+            body, tools = fill(texts.entries, name=name, count=len(documents)), (searcher, reader, *manage)
 
-        section = f"## {name}\n\n{intro}\n\n{body}"
-        system = "\n\n".join(part for part in (request.system, section) if part)
-
+        system = paragraphs(request.system, heading, body)
         async for event in next(replace(request, system=system, tools=(*request.tools, *tools))):
             yield event
 
     return consult
+
+
+def _ingesting(store: Store, home: Path, folder: Path, name: str, net: Net, texts: Texts) -> tuple[Tool, ...]:
+    def add(url: str, title: str) -> str:
+        response = net.request(url)
+        if response.status >= 400:
+            raise ValueError(f"{url} answered HTTP {response.status}")
+        folder.mkdir(parents=True, exist_ok=True)
+        if "pdf" in response.media or response.body.startswith(b"%PDF-"):
+            file = folder / f"{_slug(title)}.pdf"
+            file.write_bytes(response.body)
+        elif (text := readable(response)) is not None:
+            file = folder / f"{_slug(title)}.md"
+            added = datetime.now(UTC).isoformat(timespec="seconds")
+            file.write_text(_frontmatter({"title": title, "source": url, "added": added}, text))
+        else:
+            raise ValueError(f"{url} is {response.media or 'of no declared type'}, not a document")
+        return f"added as {file.relative_to(home)}"
+
+    def remove(id: str) -> str:
+        document = store.read(id)
+        if document is None or not document.path.resolve().is_relative_to(folder.resolve()):
+            raise FileNotFoundError(f"no added document {id!r}")
+        document.path.unlink()
+        return f"removed {id}"
+
+    return (
+        tool(add, name=f"{name}__add", description=fill(texts.add, name=name)),
+        tool(remove, name=f"{name}__remove", description=fill(texts.remove, name=name)),
+    )
 
 
 def _passages(document: Document, size: int, overlap: int) -> list[Passage]:
@@ -347,24 +395,26 @@ def _text(passage: Passage) -> str:
 
 def _bm25(passages: Sequence[Passage], query: str, limit: int, k1: float, b: float) -> list[Passage]:
     """Rank passages by BM25 over title and text; only positive scores count."""
-    bags = [Counter(_tokens(_text(p))) for p in passages]
-    total = len(passages)
-    average = sum(sum(bag.values()) for bag in bags) / total if total else 0.0
-
-    def idf(term: str) -> float:
-        containing = sum(term in bag for bag in bags)
-        return math.log(1 + (total - containing + 0.5) / (containing + 0.5))
-
-    def score(bag: Counter[str]) -> float:
-        length = sum(bag.values())
-        return sum(
-            idf(term) * bag[term] * (k1 + 1) / (bag[term] + k1 * (1 - b + b * length / average))
-            for term in set(_tokens(query))
-            if term in bag
-        )
-
-    ranked = sorted(zip(map(score, bags), passages, strict=True), key=lambda pair: -pair[0])
+    found = bm25.scores([_tokens(_text(p)) for p in passages], _tokens(query), k1, b)
+    ranked = sorted(zip(found, passages, strict=True), key=lambda pair: -pair[0])
     return [passage for value, passage in ranked[:limit] if value > 0]
+
+
+async def _vectors(embedder: Embedder, index: Path, passages: Sequence[Passage], size: int) -> list[list[float]]:
+    """The vectors of `passages`, from the `index` file where the text hasn't changed; the file then keeps
+    exactly theirs."""
+    cached = _INDEX.validate_json(index.read_bytes()) if index.exists() else {}
+    keys = [_digest(p) for p in passages]
+    kept = {k: v for k, v in cached.items() if k in keys and len(v) == size}
+
+    missing = [(k, p) for k, p in zip(keys, passages, strict=True) if k not in kept]
+    if missing:
+        fresh = await embedder.embed([_text(p) for _, p in missing], "document")
+        kept |= {k: v for (k, _), v in zip(missing, fresh, strict=True)}
+    if kept != cached:
+        index.parent.mkdir(parents=True, exist_ok=True)
+        index.write_text(json.dumps(kept))
+    return [kept[k] for k in keys]
 
 
 def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
@@ -378,14 +428,33 @@ def _digest(passage: Passage) -> str:
 
 _INDEX = TypeAdapter(dict[str, list[float]])
 
+_STRING = TypeAdapter(str)
+
 _FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n?", re.DOTALL)
 
 
+def _frontmatter(fields: Mapping[str, str], body: str) -> str:
+    """A markdown file with `fields` in its frontmatter, each a JSON string, which YAML reads as well; a value
+    with a line break or a colon stays one value."""
+    lines = (f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in fields.items())
+    return "\n".join(("---", *lines, "---", "", body.strip(), ""))
+
+
 def _split(text: str) -> tuple[dict[str, str], str]:
+    """The frontmatter fields and the body; a value is read as a JSON string when it is one, as `_frontmatter`
+    writes them, and otherwise as written by hand, without surrounding quotes."""
     if (match := _FRONTMATTER.match(text)) is None:
         return {}, text
+
+    def value(raw: str) -> str:
+        try:
+            return _STRING.validate_json(raw)
+        except ValidationError:
+            return raw.strip("'\"")
+
     pairs = (line.partition(":") for line in match.group(1).splitlines() if ":" in line)
-    return {key.strip(): value.strip().strip("'\"") for key, _, value in pairs}, text[match.end() :]
+    return {key.strip(): value(raw.strip()) for key, _, raw in pairs}, text[match.end() :]
+
 
 
 def _tokens(text: str) -> list[str]:

@@ -42,6 +42,7 @@ from virtus.message import (
     UserMessage,
 )
 from virtus.provider import Provider
+from virtus.providers.connection import Connection
 from virtus.request import Request
 from virtus.tool import Tool
 
@@ -71,11 +72,7 @@ class Responses(Provider):
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
-        self._api_key = api_key
-        self._base_url = base_url
-        self._timeout = timeout
-        self._max_retries = max_retries
-        self._http_client = http_client
+        self._connection = Connection(api_key, base_url, timeout, max_retries, http_client)
 
     async def complete(self, request: Request) -> AsyncIterator[Delta | AssistantMessage]:
         if request.media:
@@ -85,7 +82,7 @@ class Responses(Provider):
             model=self.model,
             instructions=request.system or omit,
             input=_input(request.messages, request.deferred),
-            tools=[_search(t) if t.name == SEARCH else _tool(t) for t in request.tools] or omit,
+            tools=[_search(t) if t.name == SEARCH and request.deferred else _tool(t) for t in request.tools] or omit,
             text=ResponseTextConfigParam(format=_format(request.output)) if request.output else omit,
             temperature=omit if self.temperature is None else self.temperature,
             max_output_tokens=omit if self.max_tokens is None else self.max_tokens,
@@ -129,25 +126,20 @@ class Responses(Provider):
 
     @cached_property
     def _client(self) -> AsyncOpenAI:
-        """Created on first use, so building an agent doesn't require credentials."""
-        return AsyncOpenAI(
-            api_key=self._api_key,
-            base_url=self._base_url,
-            timeout=self._timeout,
-            max_retries=self._max_retries,
-            http_client=self._http_client,
-        )
+        return self._connection.openai()
 
     def __repr__(self) -> str:
         return f"Responses({self.model!r})"
 
 
 def _input(history: Sequence[Message], deferred: Sequence[Tool]) -> list[ResponseInputItemParam]:
-    """The history as input items; a search call and its result become the API's own tool search items.
+    """The history as input items; with deferred tools, a search call and its result become the API's own tool
+    search items, and without them a tool named like the search is an ordinary function.
 
     The result's `tool_search_output` carries the definitions of the tools it loaded, found in `deferred` by
     name: that is how the API learns them, so loaded tools are never in `tools`. Its text has no place there.
     """
+    searching = bool(deferred)
 
     def convert(message: Message) -> Iterator[ResponseInputItemParam]:
         match message:
@@ -162,8 +154,8 @@ def _input(history: Sequence[Message], deferred: Sequence[Tool]) -> list[Respons
                 if content:
                     yield EasyInputMessageParam(role="assistant", content=content)
                 for call in calls:
-                    yield _call(call)
-            case ToolResult(call_id=call_id, name=name, tools=names) if name == SEARCH:
+                    yield _call(call, searching)
+            case ToolResult(call_id=call_id, name=name, tools=names) if name == SEARCH and searching:
                 tools = [_tool(t, deferred=True) for t in deferred if t.name in names]
                 yield ResponseToolSearchOutputItemParamParam(
                     type="tool_search_output", call_id=call_id, execution="client", status="completed", tools=tools
@@ -184,8 +176,8 @@ def _input(history: Sequence[Message], deferred: Sequence[Tool]) -> list[Respons
     return [item for message in history for item in convert(message)]
 
 
-def _call(call: ToolCall) -> ResponseInputItemParam:
-    if call.name == SEARCH:
+def _call(call: ToolCall, searching: bool) -> ResponseInputItemParam:
+    if call.name == SEARCH and searching:
         arguments: object = json.loads(call.arguments or "{}")
         return ToolSearchCall(
             type="tool_search_call", call_id=call.id, arguments=arguments, execution="client", status="completed"

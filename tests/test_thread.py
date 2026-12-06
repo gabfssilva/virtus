@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
 
@@ -9,16 +10,21 @@ from virtus import (
     AssistantMessage,
     Capability,
     Delta,
+    Dispatch,
+    File,
     Image,
-    Provider,
+    JsonJournal,
     Request,
     ToolResult,
     Usage,
     UserMessage,
     agent,
+    lazy,
     on_input,
+    secrets,
     tool,
 )
+from virtus.dispatch import Dispatcher
 
 
 def describe_thread():
@@ -103,16 +109,7 @@ def describe_thread():
         assert thread.history == (UserMessage("hi"), AssistantMessage("hello"))
 
     async def it_runs_concurrent_calls_one_at_a_time():
-        class Slow(Provider):
-            def __init__(self) -> None:
-                self.requests: list[Request] = []
-
-            async def complete(self, request: Request) -> AsyncIterator[Delta | AssistantMessage]:
-                self.requests.append(request)
-                await asyncio.sleep(0.01)
-                yield AssistantMessage(f"reply {len(self.requests)}")
-
-        provider = Slow()
+        provider = Yielding(AssistantMessage("reply 1"), AssistantMessage("reply 2"))
 
         @agent(provider=provider)
         async def chat(message: str) -> str: ...
@@ -154,12 +151,30 @@ def describe_agent_thread():
         assert chat.thread(first.id).path == first.path
 
     async def it_runs_calls_on_one_conversation_one_at_a_time():
-        @agent(provider=Scripted(AssistantMessage("one"), AssistantMessage("two")))
+        @agent(provider=Yielding(AssistantMessage("one"), AssistantMessage("two")))
         async def chat(message: str) -> str: ...
 
         await asyncio.gather(chat.thread("user-42")("first"), chat.thread("user-42")("second"))
 
         assert chat.thread("user-42").history == (
+            UserMessage("first"),
+            AssistantMessage("one"),
+            UserMessage("second"),
+            AssistantMessage("two"),
+        )
+
+    async def it_runs_one_at_a_time_through_journals_over_the_same_folder(tmp_path: Path):
+        store, alias = tmp_path / "store", tmp_path / "alias"
+        store.mkdir()
+        alias.symlink_to(store)
+
+        @agent(provider=Yielding(AssistantMessage("one"), AssistantMessage("two")), journal=JsonJournal(store))
+        async def chat(message: str) -> str: ...
+
+        other = chat.replace(journal=JsonJournal(alias))
+        await asyncio.gather(chat.thread("ana")("first"), other.thread("ana")("second"))
+
+        assert chat.thread("ana").history == (
             UserMessage("first"),
             AssistantMessage("one"),
             UserMessage("second"),
@@ -300,6 +315,52 @@ def describe_dispatch():
         assert isinstance(result, ToolResult)
         assert json.loads(result.content) == {"researcher": "ok", "writer": "written"}
 
+    async def it_stays_one_tool_out_of_reach_of_secrets_and_lazy():
+        lead_provider = Scripted(_dispatch({"topic": "hello"}, "researcher", "writer"), _done())
+
+        @agent(provider=Scripted(AssistantMessage("written")))
+        async def writer(topic: str) -> str:
+            """Write about {topic}"""
+            ...
+
+        researcher = _researcher_with(Scripted(AssistantMessage("ok")))
+        capabilities = [lazy(researcher), secrets(token="s3cret"), writer]
+
+        @agent(provider=lead_provider, capabilities=capabilities)
+        async def lead(message: str) -> str: ...
+
+        await lead("go")
+
+        [dispatch] = [t for t in lead_provider.requests[0].tools if t.name == "dispatch"]
+        assert type(dispatch) is Dispatcher
+        assert lead_provider.requests[0].system.count("Agents you can `dispatch` to:") == 1
+        result = lead_provider.requests[1].messages[-1]
+        assert isinstance(result, ToolResult)
+        assert json.loads(result.content) == {"researcher": "ok", "writer": "written"}
+
+    async def it_takes_its_texts_from_the_calling_agent():
+        lead_provider = Scripted(_dispatch({"topic": "bees"}, "researcher:insects"), _done())
+        texts = Dispatch(header="Agentes:", description="Envia.", conversations="Conversas:")
+
+        @agent(provider=lead_provider, capabilities=[_researcher_with(Scripted(_done()))], dispatch=texts)
+        async def lead(message: str) -> str: ...
+
+        await lead.thread()("go")
+
+        assert [t.description for t in lead_provider.requests[0].tools] == ["Envia."]
+        assert lead_provider.requests[0].system == "Agentes:\n- researcher: Research {topic}"
+        assert lead_provider.requests[1].system == "Agentes:\n- researcher: Research {topic} Conversas: insects"
+
+    async def it_refuses_two_tools_of_the_same_name():
+        @tool
+        def dispatch(to: str) -> str:
+            return to
+
+        lead = _lead_for(_researcher_with(Scripted()), Scripted(_done()))
+
+        with pytest.raises(ValueError, match="lead: more than one tool named dispatch"):
+            await lead.extend(dispatch)("go")
+
     async def it_rejects_arguments_the_template_does_not_take():
         lead_provider = Scripted(_dispatch({"subject": "bees"}, "researcher"), _done())
         lead = _lead_for(_researcher_with(Scripted()), lead_provider)
@@ -334,6 +395,15 @@ def describe_dispatch():
         with pytest.raises(TypeError, match="describer: can't be dispatched to; the model can't fill picture"):
 
             @agent(provider=Scripted(), capabilities=[describer])
+            async def lead(message: str) -> str: ...
+
+    async def it_refuses_agents_with_file_parameters():
+        @agent(provider=Scripted())
+        async def reviewer(papers: list[File]) -> str: ...
+
+        with pytest.raises(TypeError, match="reviewer: can't be dispatched to; the model can't fill papers"):
+
+            @agent(provider=Scripted(), capabilities=[reviewer])
             async def lead(message: str) -> str: ...
 
     async def it_rejects_addresses_of_unknown_agents():
@@ -406,3 +476,12 @@ def _researcher_with(provider: Scripted):
         ...
 
     return researcher
+
+
+class Yielding(Scripted):
+    """Gives way to the other tasks once per call, which is where a call left unguarded would interleave."""
+
+    async def complete(self, request: Request) -> AsyncIterator[Delta | AssistantMessage]:
+        await asyncio.sleep(0)
+        async for event in super().complete(request):
+            yield event

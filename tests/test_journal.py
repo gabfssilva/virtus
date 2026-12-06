@@ -81,6 +81,18 @@ def describe_json_journal():
         assert journal.read(("ana", "researcher", "bees")) is None
         assert journal.read(("bia",)) == HISTORY[:1]
 
+    def it_reports_children_it_could_not_delete(tmp_path: Path):
+        journal = JsonJournal(tmp_path)
+        journal.write(("ana",), HISTORY[:1])
+        journal.write(("ana", "researcher", "bees"), HISTORY[:1])
+        locked = tmp_path / "ana" / "researcher"
+        locked.chmod(0o500)
+        try:
+            with pytest.raises(PermissionError):
+                journal.delete(("ana",))
+        finally:
+            locked.chmod(0o700)
+
     def it_keeps_every_path_inside_the_directory(tmp_path: Path):
         journal = JsonJournal(tmp_path / "threads")
 

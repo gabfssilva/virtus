@@ -44,20 +44,30 @@ from virtus.message import (
     ToolResult,
     Usage,
     UserMessage,
+    image_type,
     transcribed,
 )
 from virtus.provider import LiveProvider, Provider, Session
+from virtus.providers.connection import Connection
 from virtus.request import Request
 from virtus.tool import Tool
+
+VOICE = "alloy"
+"""The voice of spoken answers when none is given: Chat Completions requires one."""
+
+MEDIA = "Media returned by the tool calls above."
 
 
 class ChatCompletions(Provider, LiveProvider):
     """Chat Completions API; `base_url` also covers compatible servers (OpenRouter, DeepSeek, Ollama, oMLX).
 
-    Options left `None` are not sent, so the server's defaults apply. `reasoning_effort` only
-    applies to reasoning models. `voice` speaks when the agent's answer is `Audio`, which only audio
-    models accept; audio in the input needs one too. Spoken answers come back as 24 kHz mono WAV.
+    Sampling options left `None` are not sent, so the server's defaults apply. `reasoning_effort` only
+    applies to reasoning models. A spoken answer, when the agent's is `Audio`, which only audio models
+    accept, comes back as 24 kHz mono WAV in `voice`, `VOICE` when it is `None`; a realtime session sends
+    no voice then, and the server picks its own. Audio in the input needs an audio model too.
     `files=False` sends a `File`'s text instead of the file, for servers whose models read no PDFs.
+    A `tool` message carries text only, so the media tool results return follow them in a user message
+    that opens with `media`.
     With a realtime model, `connect` opens the Realtime API for `Thread.live`.
     `http_client` replaces the SDK's own, e.g. `openai.DefaultAsyncHttpxClient(verify=...)` for a server whose
     certificate is self-signed or signed by a private CA.
@@ -77,24 +87,22 @@ class ChatCompletions(Provider, LiveProvider):
         reasoning_effort: ReasoningEffort = None,
         voice: str | None = None,
         files: bool = True,
+        media: str = MEDIA,
     ) -> None:
         self.model = model
         self.files = files
+        self.media = media
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
         self.voice = voice
-        self._api_key = api_key
-        self._base_url = base_url
-        self._timeout = timeout
-        self._max_retries = max_retries
-        self._http_client = http_client
+        self._connection = Connection(api_key, base_url, timeout, max_retries, http_client)
 
     async def complete(self, request: Request) -> AsyncIterator[Delta | AssistantMessage]:
         wants_audio = "audio" in request.media
         stream = await self._client.chat.completions.create(
             model=self.model,
-            messages=_messages(request.system, request.messages, files=self.files),
+            messages=_messages(request.system, request.messages, files=self.files, media=self.media),
             # Chat Completions has no deferred loading: a deferred tool is sent once a result has loaded it.
             tools=[_tool(t) for t in (*request.tools, *request.loaded)] or omit,
             response_format=_response_format(request.output) if request.output else omit,
@@ -102,7 +110,7 @@ class ChatCompletions(Provider, LiveProvider):
             max_completion_tokens=omit if self.max_tokens is None else self.max_tokens,
             reasoning_effort=omit if self.reasoning_effort is None else self.reasoning_effort,
             # Streamed audio is only offered as raw PCM; it is wrapped as WAV below.
-            audio=ChatCompletionAudioParam(voice=self.voice or "alloy", format="pcm16") if wants_audio else omit,
+            audio=ChatCompletionAudioParam(voice=self.voice or VOICE, format="pcm16") if wants_audio else omit,
             # The SDK's `modalities` does not admit `image`, which OpenRouter and Gemini-style servers take.
             extra_body={"modalities": ["text", *request.media]} if request.media else None,
             stream=True,
@@ -157,21 +165,17 @@ class ChatCompletions(Provider, LiveProvider):
 
     @cached_property
     def _client(self) -> AsyncOpenAI:
-        """Created on first use, so building an agent doesn't require credentials."""
-        return AsyncOpenAI(
-            api_key=self._api_key,
-            base_url=self._base_url,
-            timeout=self._timeout,
-            max_retries=self._max_retries,
-            http_client=self._http_client,
-        )
+        return self._connection.openai()
 
     def __repr__(self) -> str:
         return f"ChatCompletions({self.model!r})"
 
 
-def _messages(system: str, history: Sequence[Message], *, files: bool = True) -> list[ChatCompletionMessageParam]:
-    """A `tool` message carries text only, so media returned by a run of tool calls follows it as a user message.
+def _messages(
+    system: str, history: Sequence[Message], *, files: bool = True, media: str = MEDIA
+) -> list[ChatCompletionMessageParam]:
+    """A `tool` message carries text only, so media returned by a run of tool calls follows it as a user message
+    that opens with `media`.
 
     A spoken answer goes back as its transcript, and an answer's images are not sent back at all: the
     API has no place for either in an assistant message. Without `files`, a file goes as its text.
@@ -219,7 +223,7 @@ def _messages(system: str, history: Sequence[Message], *, files: bool = True) ->
             audio = [a for m in results for a in m.audio]
             attached = [f for m in results for f in m.files]
             if are_results and (images or audio or attached):
-                note = ChatCompletionContentPartTextParam(type="text", text="Media returned by the tool calls above.")
+                note = ChatCompletionContentPartTextParam(type="text", text=media)
                 yield ChatCompletionUserMessageParam(role="user", content=[note, *_media(images, audio, attached)])
 
     prompt = [ChatCompletionSystemMessageParam(role="system", content=system)] if system else []
@@ -268,11 +272,10 @@ def _images(delta: ChoiceDelta) -> Iterator[Image]:
     """Images generated by the model arrive as `images` on the delta, a data URL each; the SDK leaves them untyped."""
     for part in _IMAGE_PARTS.validate_python((delta.model_extra or {}).get("images") or []):
         header, _, data = part.image_url.url.partition(",")
-        match header.removeprefix("data:").removesuffix(";base64"):
-            case "image/jpeg" | "image/png" | "image/gif" | "image/webp" as media_type:
-                yield Image(b64decode(data), media_type)
-            case other:
-                raise TypeError(f"unsupported image type in the answer: {other!r}")
+        media = header.removeprefix("data:").removesuffix(";base64")
+        if (media_type := image_type(media)) is None:
+            raise TypeError(f"unsupported image type in the answer: {media!r}")
+        yield Image(b64decode(data), media_type)
 
 
 def _tool(tool: Tool) -> ChatCompletionToolParam:

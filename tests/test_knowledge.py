@@ -5,8 +5,10 @@ from pathlib import Path
 import pytest
 
 from tests.scripted import Scripted, calls
+from tests.test_http import Server, net
 from tests.test_pdf import document
 from virtus import AssistantMessage, Embedder, Store, ToolResult, agent, knowledge, memory
+from virtus.knowledge import Texts
 from virtus.provider import Kind
 
 
@@ -16,6 +18,12 @@ def write(root: Path, name: str, text: str) -> None:
 
 
 def describe_store():
+    def it_never_resolves_ids_outside_the_store(tmp_path: Path):
+        (tmp_path / "escape.md").write_text("secret")
+        write(tmp_path / "store", "inside.md", "ok")
+
+        assert Store(tmp_path / "store").read("../escape.md") is None
+
     def it_titles_documents_from_frontmatter_heading_or_file_name(tmp_path: Path):
         write(tmp_path, "a.md", "---\ntitle: 'From frontmatter'\n---\n# Heading\nbody")
         write(tmp_path, "b.md", "# From heading\nbody")
@@ -77,6 +85,17 @@ def describe_store():
         assert embedder.calls[-2:] == [(["puppy"], "query"), (["Canines\n\nThey bark and fetch."], "document")]
         assert list(json.loads((tmp_path / ".embeddings.json").read_text()).values()) == [[0.0, 1.0, 0.0]]
 
+    async def it_ranks_by_cosine_across_overlapping_roots_and_files_sharing_an_index(tmp_path: Path):
+        write(tmp_path, "cats.md", "# Felines\nThey purr.")
+        write(tmp_path / "pets", "dogs.md", "# Canines\nThey bark.")
+        embedder = Counting()
+        store = Store(tmp_path, tmp_path / "pets", tmp_path / "cats.md", embedder=embedder)
+
+        assert [p.id for p in await store.search("puppy", limit=2)] == ["pets/dogs.md", "dogs.md"]
+        await store.search("puppy")
+
+        assert [kind for _, kind in embedder.calls] == ["query", "document", "document", "query"]
+
     async def it_takes_the_index_name_and_the_bm25_constants(tmp_path: Path):
         write(tmp_path, "cats.md", "# Cats\nCats purr.")
         write(tmp_path, "long.md", "# Long\n" + "cats " * 3 + "filler " * 100)
@@ -133,8 +152,8 @@ def describe_passages():
         write(tmp_path, "manual.md", f"# Manual\n{filler}\n\nRefunds take five business days.\n\n{filler}")
         hit = (await Store(tmp_path).search("refunds"))[0]
         provider = Scripted(
-            calls(("docs_read", {"id": "manual.md"})),
-            calls(("docs_read", {"id": hit.id})),
+            calls(("docs__read", {"id": "manual.md"})),
+            calls(("docs__read", {"id": hit.id})),
             AssistantMessage("five days"),
         )
 
@@ -178,12 +197,12 @@ def describe_knowledge():
         (request,) = provider.requests
         assert request.system.startswith("base\n\n## knowledge\n\n")
         assert "### FAQ (faq.md)\nRefunds take 5 days." in request.system
-        assert request.tools == ()
+        assert [t.name for t in request.tools] == ["knowledge__add", "knowledge__remove"]
 
     async def it_injects_the_index_and_a_read_tool_when_the_content_is_too_big(tmp_path: Path):
         write(tmp_path, "faq.md", "# FAQ\n" + "Refunds take 5 days. " * 50)
         write(tmp_path, "terms.md", "# Terms\n" + "Be nice. " * 50)
-        provider = Scripted(calls(("docs_read", {"id": "faq.md"})), AssistantMessage("5 days"))
+        provider = Scripted(calls(("docs__read", {"id": "faq.md"})), AssistantMessage("5 days"))
 
         @agent(provider=provider, capabilities=[knowledge(tmp_path, name="docs", max_tokens=100)])
         async def bot(question: str) -> str: ...
@@ -192,14 +211,14 @@ def describe_knowledge():
 
         first, second = provider.requests
         assert "- faq.md: FAQ\n- terms.md: Terms" in first.system
-        assert [t.name for t in first.tools] == ["docs_read"]
+        assert [t.name for t in first.tools] == ["docs__read", "docs__add", "docs__remove"]
         assert second.messages[-1].content == "# FAQ\n\n" + ("Refunds take 5 days. " * 50).strip()
 
     async def it_searches_by_meaning_with_an_embedder(tmp_path: Path):
         for i in range(40):
             write(tmp_path, f"topic-{i:02}.md", f"# Topic {i}\nSomething about subject number {i}.")
         write(tmp_path, "cats.md", "# Felines\nThey purr.")
-        provider = Scripted(calls(("knowledge_search", {"query": "kitten"})), AssistantMessage("ok"))
+        provider = Scripted(calls(("knowledge__search", {"query": "kitten"})), AssistantMessage("ok"))
 
         @agent(provider=provider, capabilities=[knowledge(tmp_path, max_tokens=50, embedder=Counting())])
         async def bot(question: str) -> str: ...
@@ -213,7 +232,7 @@ def describe_knowledge():
     async def it_takes_the_intro_estimate_hits_and_snippet(tmp_path: Path):
         for i in range(3):
             write(tmp_path, f"refunds-{i}.md", f"# Refunds {i}\nRefunds take {i} business days.")
-        provider = Scripted(calls(("knowledge_search", {"query": "refunds"})), AssistantMessage("ok"))
+        provider = Scripted(calls(("knowledge__search", {"query": "refunds"})), AssistantMessage("ok"))
         consulting = knowledge(tmp_path, intro="Policies.", max_tokens=10, chars_per_token=1, hits=2, snippet=7)
 
         @agent(provider=provider, capabilities=[consulting])
@@ -229,7 +248,7 @@ def describe_knowledge():
         for i in range(40):
             write(tmp_path, f"topic-{i:02}.md", f"# Topic {i}\nSomething about subject number {i}.")
         write(tmp_path, "refunds.md", "# Refund policy\nRefunds take five business days.")
-        provider = Scripted(calls(("knowledge_search", {"query": "refund policy"})), AssistantMessage("ok"))
+        provider = Scripted(calls(("knowledge__search", {"query": "refund policy"})), AssistantMessage("ok"))
 
         @agent(provider=provider, capabilities=[knowledge(tmp_path, max_tokens=50)])
         async def bot(question: str) -> str: ...
@@ -238,13 +257,148 @@ def describe_knowledge():
 
         first, second = provider.requests
         assert "41 entries" in first.system
-        assert [t.name for t in first.tools] == ["knowledge_search", "knowledge_read"]
+        assert [t.name for t in first.tools] == [
+            "knowledge__search",
+            "knowledge__read",
+            "knowledge__add",
+            "knowledge__remove",
+        ]
         assert second.messages[-1].content.startswith("- refunds.md: Refund policy\n  Refunds take five business days.")
+
+
+def describe_ingesting():
+    async def it_keeps_a_page_as_markdown_and_finds_it_in_the_next_step(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        write(tmp_path, "faq.md", "# FAQ\nAsk away.")
+        page = b"<html><head><title>x</title></head><body><h1>Refunds</h1><p>Five days.</p></body></html>"
+        server = Server((200, "text/html; charset=utf-8", page))
+        monkeypatch.setattr(net, "urlopen", server)
+        added = calls(("knowledge__add", {"url": "https://example.com/refunds", "title": "Refund policy"}))
+        provider = Scripted(added, AssistantMessage("ok"))
+
+        @agent(provider=provider, capabilities=[knowledge(tmp_path)])
+        async def bot(question: str) -> str: ...
+
+        await bot("learn this")
+
+        second = provider.requests[1]
+        assert second.messages[-1].content == "added as ingested/refund-policy.md"
+        assert "### Refund policy (ingested/refund-policy.md)\nRefunds\n\nFive days." in second.system
+        assert 'source: "https://example.com/refunds"\n' in (tmp_path / "ingested" / "refund-policy.md").read_text()
+
+    async def it_keeps_a_pdf_as_it_came(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(net, "urlopen", Server((200, "application/octet-stream", document("Final terms"))))
+        added = calls(("knowledge__add", {"url": "https://example.com/terms", "title": "Terms"}))
+        provider = Scripted(added, AssistantMessage("ok"))
+
+        @agent(provider=provider, capabilities=[knowledge(tmp_path)])
+        async def bot(question: str) -> str: ...
+
+        await bot("learn this")
+
+        assert provider.requests[1].messages[-1].content == "added as ingested/terms.pdf"
+        assert (tmp_path / "ingested" / "terms.pdf").read_bytes().startswith(b"%PDF-")
+        assert "Final terms" in provider.requests[1].system
+
+    async def it_replaces_a_document_of_the_same_title_and_type(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(net, "urlopen", Server((200, "text/plain", b"draft"), (200, "text/plain", b"final")))
+        provider = Scripted(
+            calls(("knowledge__add", {"url": "https://example.com/a", "title": "Terms"})),
+            calls(("knowledge__add", {"url": "https://example.com/b", "title": "Terms"})),
+            AssistantMessage("ok"),
+        )
+
+        @agent(provider=provider, capabilities=[knowledge(tmp_path)])
+        async def bot(question: str) -> str: ...
+
+        await bot("learn this")
+
+        assert [f.name for f in (tmp_path / "ingested").iterdir()] == ["terms.md"]
+        assert "### Terms (ingested/terms.md)\nfinal" in provider.requests[2].system
+
+    async def it_refuses_errors_and_binaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(net, "urlopen", Server((404, "text/html", b"gone"), (200, "image/png", b"\x89PNG")))
+        added = calls(
+            ("knowledge__add", {"url": "https://example.com/gone", "title": "Gone"}),
+            ("knowledge__add", {"url": "https://example.com/logo.png", "title": "Logo"}),
+        )
+        provider = Scripted(added, AssistantMessage("ok"))
+
+        @agent(provider=provider, capabilities=[knowledge(tmp_path)])
+        async def bot(question: str) -> str: ...
+
+        await bot("learn this")
+
+        gone, logo = provider.requests[1].messages[-2:]
+        assert isinstance(gone, ToolResult) and gone.is_error and "HTTP 404" in gone.content
+        assert isinstance(logo, ToolResult) and logo.is_error and "image/png" in logo.content
+        assert not (tmp_path / "ingested").exists() or not any((tmp_path / "ingested").iterdir())
+
+    async def it_removes_only_what_it_added(tmp_path: Path):
+        write(tmp_path, "faq.md", "# FAQ\nAsk away.")
+        write(tmp_path / "ingested", "old.md", "---\ntitle: Old\n---\nstale")
+        removed = calls(("knowledge__remove", {"id": "ingested/old.md"}), ("knowledge__remove", {"id": "faq.md"}))
+        provider = Scripted(removed, AssistantMessage("ok"))
+
+        @agent(provider=provider, capabilities=[knowledge(tmp_path)])
+        async def bot(question: str) -> str: ...
+
+        await bot("clean up")
+
+        old, faq = provider.requests[1].messages[-2:]
+        assert isinstance(old, ToolResult) and (old.content, old.is_error) == ("removed ingested/old.md", False)
+        assert isinstance(faq, ToolResult) and faq.is_error
+        assert (tmp_path / "faq.md").exists() and not (tmp_path / "ingested" / "old.md").exists()
+
+    async def it_takes_the_folder_and_stays_read_only_without_one_or_a_directory(tmp_path: Path):
+        write(tmp_path, "faq.md", "# FAQ\nAsk away.")
+        provider = Scripted(AssistantMessage("ok"), AssistantMessage("ok"), AssistantMessage("ok"))
+
+        @agent(provider=provider, capabilities=[knowledge(tmp_path, ingest="web", name="docs")])
+        async def folder(question: str) -> str: ...
+
+        @agent(provider=provider, capabilities=[knowledge(tmp_path, ingest=None)])
+        async def disabled(question: str) -> str: ...
+
+        @agent(provider=provider, capabilities=[knowledge(tmp_path / "faq.md")])
+        async def file(question: str) -> str: ...
+
+        for bot in (folder, disabled, file):
+            await bot("?")
+
+        assert [[t.name for t in r.tools] for r in provider.requests] == [["docs__add", "docs__remove"], [], []]
+
+    async def it_takes_a_directory_named_like_a_document_as_one(tmp_path: Path):
+        write(tmp_path / "acervo.md", "faq.md", "# FAQ\nAsk away.")
+        provider = Scripted(AssistantMessage("ok"))
+
+        @agent(provider=provider, capabilities=[knowledge(tmp_path / "acervo.md")])
+        async def bot(question: str) -> str: ...
+
+        await bot("?")
+
+        assert [t.name for t in provider.requests[0].tools] == ["knowledge__add", "knowledge__remove"]
+
+    async def it_never_removes_through_a_link_out_of_its_folder(tmp_path: Path):
+        write(tmp_path / "guides", "setup.md", "# Setup\nRun it.")
+        (tmp_path / "ingested").mkdir()
+        (tmp_path / "ingested" / "setup.md").symlink_to(tmp_path / "guides" / "setup.md")
+        provider = Scripted(calls(("knowledge__remove", {"id": "ingested/setup.md"})), AssistantMessage("ok"))
+
+        @agent(provider=provider, capabilities=[knowledge(tmp_path)])
+        async def bot(question: str) -> str: ...
+
+        await bot("clean up")
+
+        result = provider.requests[1].messages[-1]
+        assert isinstance(result, ToolResult) and result.is_error
+        assert (tmp_path / "ingested" / "setup.md").is_symlink()
 
 
 def describe_memory():
     async def it_persists_notes_across_agents_on_the_same_path(tmp_path: Path):
-        remember = calls(("memory_remember", {"title": "User's name", "content": "Ana"}))
+        remember = calls(("memory__remember", {"title": "User's name", "content": "Ana"}))
         writer = Scripted(remember, AssistantMessage("noted"))
 
         @agent(provider=writer, capabilities=[memory(tmp_path / "notes")])
@@ -252,7 +406,7 @@ def describe_memory():
 
         assert await first("I'm Ana") == "noted"
         assert writer.requests[1].messages[-1].content == "saved as user-s-name.md"
-        assert (tmp_path / "notes" / "user-s-name.md").read_text().startswith("---\ntitle: User's name\ncreated: ")
+        assert (tmp_path / "notes" / "user-s-name.md").read_text().startswith('---\ntitle: "User\'s name"\ncreated: "')
 
         reader = Scripted(AssistantMessage("Ana"))
 
@@ -261,13 +415,25 @@ def describe_memory():
 
         assert await second("who am I?") == "Ana"
         assert "### User's name (user-s-name.md)\nAna" in reader.requests[0].system
-        assert [t.name for t in reader.requests[0].tools] == ["memory_remember", "memory_forget"]
+        assert [t.name for t in reader.requests[0].tools] == ["memory__remember", "memory__forget"]
+
+    async def it_keeps_a_title_with_a_line_break_or_a_colon_whole(tmp_path: Path):
+        title = "Plan: v2\nsource: elsewhere"
+        remember = calls(("memory__remember", {"title": title, "content": "Ship it."}))
+        provider = Scripted(remember, AssistantMessage("ok"))
+
+        @agent(provider=provider, capabilities=[memory(tmp_path)])
+        async def bot(message: str) -> str: ...
+
+        await bot("remember")
+
+        [note] = Store(tmp_path).documents()
+        assert (note.title, note.content) == (title, "Ship it.")
 
     async def it_forgets_by_id_and_reports_unknown_ids(tmp_path: Path):
         write(tmp_path, "old.md", "---\ntitle: Old\n---\nstale")
-        provider = Scripted(
-            calls(("memory_forget", {"id": "old.md"}), ("memory_forget", {"id": "missing.md"})), AssistantMessage("ok")
-        )
+        forget = calls(("memory__forget", {"id": "old.md"}), ("memory__forget", {"id": "missing.md"}))
+        provider = Scripted(forget, AssistantMessage("ok"))
 
         @agent(provider=provider, capabilities=[memory(tmp_path)])
         async def bot(message: str) -> str: ...
@@ -290,6 +456,28 @@ def describe_memory():
 
         assert "(nothing yet)" in provider.requests[0].system
 
+    async def it_takes_the_texts_and_fills_in_the_name_in_both_kinds(tmp_path: Path):
+        texts = Texts(empty="(vazio)", remember="Guarda {name}.", read="Lê {name}.", add="Busca {name} {x}.")
+        write(tmp_path / "docs", "faq.md", "# FAQ\nAsk away.")
+        provider = Scripted(AssistantMessage("ok"), AssistantMessage("ok"))
+
+        notas = memory(tmp_path / "notes", name="notas", intro="Suas {name}.", texts=texts)
+
+        @agent(provider=provider, capabilities=[notas])
+        async def remembering(message: str) -> str: ...
+
+        @agent(provider=provider, capabilities=[knowledge(tmp_path / "docs", intro="Base {name}.", texts=texts)])
+        async def consulting(message: str) -> str: ...
+
+        await remembering("hi")
+        await consulting("hi")
+
+        notes, docs = provider.requests
+        assert notes.system == "## notas\n\nSuas notas.\n\n(vazio)"
+        assert notes.tools[0].description == "Guarda notas."
+        assert docs.system.startswith("## knowledge\n\nBase knowledge.\n\n### FAQ")
+        assert docs.tools[0].description == "Busca knowledge {x}."
+
 
 class Counting(Embedder):
     """Three axes: cats, dogs and everything else; records every call."""
@@ -309,11 +497,3 @@ class Counting(Embedder):
         if any(word in lowered for word in ("dog", "canine", "puppy", "bark")):
             return [0.0, 1.0, 0.0]
         return [0.0, 0.0, 1.0]
-
-
-@pytest.mark.parametrize("arguments", [{"id": "../escape.md"}])
-def it_never_resolves_ids_outside_the_store(tmp_path: Path, arguments: dict[str, str]):
-    (tmp_path / "escape.md").write_text("secret")
-    write(tmp_path / "store", "inside.md", "ok")
-
-    assert Store(tmp_path / "store").read(json.loads(json.dumps(arguments))["id"]) is None

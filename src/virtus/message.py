@@ -1,15 +1,19 @@
 import io
-import mimetypes
 import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from pydantic import TypeAdapter, ValidationError
+
 type ImageType = Literal["image/jpeg", "image/png", "image/gif", "image/webp"]
 type AudioType = Literal["audio/wav", "audio/mpeg", "audio/flac", "audio/ogg", "audio/aac"]
 type FileType = Literal["application/pdf"]
 type MediaType = ImageType | AudioType | FileType
+
+RATE = 24_000
+"""Samples per second of the 16-bit mono PCM speech streams in and out: `AudioDelta`, `Session`, `Live`."""
 
 
 @dataclass(frozen=True)
@@ -20,11 +24,9 @@ class Image:
     @classmethod
     def read(cls, path: str | Path) -> "Image":
         """Load an image file, taking the media type from its extension."""
-        match mimetypes.guess_type(str(path))[0]:
-            case "image/jpeg" | "image/png" | "image/gif" | "image/webp" as media_type:
-                return cls(Path(path).read_bytes(), media_type)
-            case other:
-                raise ValueError(f"{path}: unsupported image type {other!r}")
+        if (media_type := image_type(_extension(path))) is None:
+            raise ValueError(f"{path}: unsupported image type")
+        return cls(Path(path).read_bytes(), media_type)
 
     @staticmethod
     def found_in(value: object) -> tuple["Image", ...]:
@@ -40,20 +42,12 @@ class Audio:
     @classmethod
     def read(cls, path: str | Path) -> "Audio":
         """Load an audio file, taking the media type from its extension."""
-        extensions: dict[str, AudioType] = {
-            ".wav": "audio/wav",
-            ".mp3": "audio/mpeg",
-            ".flac": "audio/flac",
-            ".ogg": "audio/ogg",
-            ".opus": "audio/ogg",
-            ".aac": "audio/aac",
-        }
-        if media_type := extensions.get(Path(path).suffix.lower()):
-            return cls(Path(path).read_bytes(), media_type)
-        raise ValueError(f"{path}: unsupported audio type")
+        if (media_type := audio_type(_extension(path))) is None:
+            raise ValueError(f"{path}: unsupported audio type")
+        return cls(Path(path).read_bytes(), media_type)
 
     @classmethod
-    def pcm16(cls, data: bytes, rate: int = 24_000) -> "Audio":
+    def pcm16(cls, data: bytes, rate: int = RATE) -> "Audio":
         """Raw 16-bit mono PCM as a WAV clip, the form speech models stream in and out."""
         buffer = io.BytesIO()
         with wave.open(buffer, "wb") as file:
@@ -82,14 +76,29 @@ class File:
     @classmethod
     def read(cls, path: str | Path) -> "File":
         """Load a PDF file, named after it."""
-        if Path(path).suffix.lower() != ".pdf":
+        if (media_type := file_type(_extension(path))) is None:
             raise ValueError(f"{path}: unsupported file type")
-        return cls(Path(path).read_bytes(), name=Path(path).name)
+        return cls(Path(path).read_bytes(), media_type, Path(path).name)
 
     @staticmethod
     def found_in(value: object) -> tuple["File", ...]:
         """The files a value carries: itself, or the items of a sequence (not a string) that are files."""
         return attached(File, value)
+
+
+def image_type(media: str) -> ImageType | None:
+    """`media` when it is an image type virtus takes, else `None`."""
+    return _typed(_IMAGE, media)
+
+
+def audio_type(media: str) -> AudioType | None:
+    """`media` when it is an audio type virtus takes, else `None`."""
+    return _typed(_AUDIO, media)
+
+
+def file_type(media: str) -> FileType | None:
+    """`media` when it is a file type virtus takes, else `None`."""
+    return _typed(_FILE, media)
 
 
 def transcribed(content: str, files: Sequence[File]) -> str:
@@ -199,3 +208,35 @@ class ToolCallDelta:
 type Delta = TextDelta | AudioDelta | ToolCallDelta
 type Message = UserMessage | AssistantMessage | ToolResult
 type Event = Delta | Message
+
+
+_IMAGE = TypeAdapter(ImageType)
+_AUDIO = TypeAdapter(AudioType)
+_FILE = TypeAdapter(FileType)
+
+_EXTENSIONS = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".flac": "audio/flac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".aac": "audio/aac",
+    ".pdf": "application/pdf",
+}
+
+
+def _extension(path: str | Path) -> str:
+    """The media type a file's extension names, or an empty string."""
+    return _EXTENSIONS.get(Path(path).suffix.lower(), "")
+
+
+def _typed[T](adapter: TypeAdapter[T], media: str) -> T | None:
+    try:
+        return adapter.validate_python(media)
+    except ValidationError:
+        return None

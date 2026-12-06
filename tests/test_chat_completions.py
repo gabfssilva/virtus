@@ -1,12 +1,11 @@
 import io
+import json
 import os
 import wave
 from collections.abc import AsyncIterator
-from types import SimpleNamespace
 
 import httpx2
 import pytest
-from openai import omit
 from openai.types import CompletionUsage
 from openai.types.chat import ChatCompletionChunk
 from openai.types.chat.chat_completion_chunk import (
@@ -113,6 +112,9 @@ def describe_messages():
                 ],
             },
         ]
+        note = {"type": "text", "text": "Mídia das ferramentas:"}
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw=="}}
+        assert _messages("", history, media="Mídia das ferramentas:")[-1] == {"role": "user", "content": [note, image]}
 
     def it_sends_files_as_file_parts_or_as_their_text_when_the_server_takes_none():
         paper = File(b"%PDF", name="paper.pdf", text="Abstract")
@@ -167,9 +169,8 @@ def describe_streaming():
             chunk(ChoiceDelta(tool_calls=[fragment(0, arguments='{"city": '), fragment(1, id="c2", name="time")])),
             chunk(ChoiceDelta(tool_calls=[fragment(0, arguments='"Paris"}'), fragment(1, arguments="{}")])),
         ]
-        provider = ChatCompletions(max_tokens=300, reasoning_effort="low")
         client = Replaying(chunks, [chunk(ChoiceDelta(content="done")), counted(prompt=40, completion=3)])
-        provider.__dict__["_client"] = client
+        provider = ChatCompletions(api_key="k", http_client=client.http, max_tokens=300, reasoning_effort="low")
 
         @agent(provider=provider)
         async def bot(message: str) -> AsyncIterator[Event]: ...
@@ -195,9 +196,8 @@ def describe_streaming():
     async def it_sends_a_deferred_tool_only_once_a_result_has_loaded_it():
         function = ChoiceDeltaToolCallFunction(name="tool_search", arguments='{"query": "weather"}')
         search = ChoiceDeltaToolCall(index=0, id="c1", type="function", function=function)
-        provider = ChatCompletions()
         client = Replaying([chunk(ChoiceDelta(tool_calls=[search]))], [chunk(ChoiceDelta(content="done"))])
-        provider.__dict__["_client"] = client
+        provider = ChatCompletions(api_key="k", http_client=client.http)
 
         @tool
         def weather(city: str) -> str:
@@ -218,9 +218,8 @@ def describe_streaming():
             chunk(ChoiceDelta(audio=ChoiceDeltaAudio(data="Rg=="))),
             chunk(ChoiceDelta(audio=ChoiceDeltaAudio(expires_at=1))),
         ]
-        provider = ChatCompletions(voice="echo")
         client = Replaying(chunks, chunks)
-        provider.__dict__["_client"] = client
+        provider = ChatCompletions(api_key="k", http_client=client.http, voice="echo")
 
         @agent(provider=provider)
         async def speak(text: str) -> Audio: ...
@@ -234,7 +233,7 @@ def describe_streaming():
             assert file.readframes(2) == b"RIFF"
         assert clip.media_type == "audio/wav"
         assert client.calls[0]["audio"] == {"voice": "echo", "format": "pcm16"}
-        assert client.calls[0]["extra_body"] == {"modalities": ["text", "audio"]}
+        assert client.calls[0]["modalities"] == ["text", "audio"]
         assert [e async for e in watch("hi")] == [
             TextDelta("Hello "),
             TextDelta("there"),
@@ -246,16 +245,15 @@ def describe_streaming():
     async def it_reads_the_images_a_server_streams_in_the_delta():
         part = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw=="}}
         delta = ChoiceDelta.model_validate({"content": "Here", "images": [part]})
-        provider = ChatCompletions()
         client = Replaying([chunk(delta)])
-        provider.__dict__["_client"] = client
+        provider = ChatCompletions(api_key="k", http_client=client.http)
 
         @agent(provider=provider)
         async def draw(subject: str) -> Image: ...
 
         assert await draw("a cat") == Image(b"\x89PNG", "image/png")
-        assert client.calls[0]["extra_body"] == {"modalities": ["text", "image"]}
-        assert client.calls[0]["audio"] is omit
+        assert client.calls[0]["modalities"] == ["text", "image"]
+        assert "audio" not in client.calls[0]
 
 
 def chunk(delta: ChoiceDelta) -> ChatCompletionChunk:
@@ -273,20 +271,19 @@ def counted(*, prompt: int, completion: int) -> ChatCompletionChunk:
 
 
 class Replaying:
-    """Stands in for `AsyncOpenAI`: each `chat.completions.create` streams the next list of chunks."""
+    """A Chat Completions server behind `httpx2.MockTransport`: records the JSON body of each request and streams
+    the next list of chunks back as server-sent events."""
 
     def __init__(self, *replies: list[ChatCompletionChunk]) -> None:
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
         self.replies = list(replies)
         self.calls: list[dict[str, object]] = []
+        self.http = httpx2.AsyncClient(transport=httpx2.MockTransport(self.answer))
 
-    async def create(self, **arguments: object) -> AsyncIterator[ChatCompletionChunk]:
-        async def stream(chunks: list[ChatCompletionChunk]) -> AsyncIterator[ChatCompletionChunk]:
-            for chunk in chunks:
-                yield chunk
-
-        self.calls.append(arguments)
-        return stream(self.replies.pop(0))
+    def answer(self, request: httpx2.Request) -> httpx2.Response:
+        self.calls.append(json.loads(request.content))
+        events = [*(chunk.model_dump_json() for chunk in self.replies.pop(0)), "[DONE]"]
+        body = "".join(f"data: {event}\n\n" for event in events)
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=body)
 
 
 def describe_http_client():
